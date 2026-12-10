@@ -1278,7 +1278,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
 
     @staticmethod
     def _require_sent(result: Any) -> None:
-        """SDK 2.23 将 Host 发送失败解包为布尔值或 sent=false。"""
+        """SDK 2.23+ 将 Host 发送失败解包为布尔值或 sent=false。"""
         if result is not True and not (isinstance(result, dict) and result.get("sent") is True):
             raise RuntimeError("平台未确认消息发送成功")
 
@@ -1469,27 +1469,43 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         )
         return {"action": "abort"}
 
-    def _collect_media_segments(self, message: Any) -> list[dict[str, Any]]:
-        """收集消息段里的图片/文件媒体。图片无 base64 时按 hash 从宿主图片库读取。"""
+    async def _load_image_base64_by_hash(self, hashv: str) -> str:
+        """按图片哈希获取 Base64：优先走 MaiBot 1.4.9+ 官方 image.get_by_hash 能力，失败时回退旧目录。"""
+        try:
+            result = await self.ctx.call_capability("image.get_by_hash", hash=hashv)
+            if isinstance(result, dict):
+                image = result.get("image") if isinstance(result.get("image"), dict) else result
+                b64 = str(image.get("base64") or "").strip()
+                if b64:
+                    return b64
+        except Exception as exc:
+            self.ctx.logger.debug("通过 image.get_by_hash 读取图片失败，回退本地图片目录：%s", exc)
+
+        def _read_legacy() -> str:
+            host_images = self._data_dir().parent.parent / "images"
+            for ext in _IMAGE_EXTS:
+                p = host_images / f"{hashv}{ext}"
+                if p.is_file():
+                    try:
+                        return base64.b64encode(p.read_bytes()).decode("ascii")
+                    except OSError:
+                        return ""
+            return ""
+
+        return await asyncio.to_thread(_read_legacy)
+
+    async def _collect_media_segments(self, message: Any) -> list[dict[str, Any]]:
+        """收集消息段里的图片/文件媒体。图片无 base64 时按 hash 从宿主能力或图片库读取。"""
         media: list[dict[str, Any]] = []
         for seg in message_media_segments(message):
             t = seg_type(seg)
             if t == "image":
                 b64 = _b64_decode_any(seg)
                 if not b64:
-                    # 历史/被引用图片通常只有 hash：从宿主图片库 data/images/<hash>.<ext> 读
+                    # MaiBot 1.4.10 起 Hook/命令消息默认 include_binary_data=False，仅提供图片 hash
                     hashv = str((seg or {}).get("binary_hash") or (seg or {}).get("hash") or "").strip().lower()
                     if hashv:
-                        host_images = self._data_dir().parent.parent / "images"
-                        for ext in _IMAGE_EXTS:
-                            p = host_images / f"{hashv}{ext}"
-                            if p.is_file():
-                                try:
-                                    raw = p.read_bytes()
-                                    b64 = base64.b64encode(raw).decode("ascii")
-                                except OSError:
-                                    b64 = ""
-                                break
+                        b64 = await self._load_image_base64_by_hash(hashv)
                 if b64:
                     media.append({"kind": "image", "data": b64, "name": str((seg or {}).get("name") or "")})
             elif t == "file":
@@ -1507,13 +1523,17 @@ class PersonalAssistantPlugin(MaiBotPlugin):
 
     async def _collect_media_with_reply(self, message: Any) -> list[dict[str, Any]]:
         """收集媒体：当前消息段 + 被引用消息里的图片/文件（支持「引用一条图片消息再交代任务」）。"""
-        media = self._collect_media_segments(message)
+        media = await self._collect_media_segments(message)
         reply_id = message_reply_id(message)
         if reply_id:
             try:
-                quoted = await self.ctx.message.get_by_id(reply_id)
+                quoted = await self.ctx.message.get_by_id(
+                    reply_id,
+                    stream_id=self._extract_stream(message),
+                    include_binary_data=True,
+                )
                 if isinstance(quoted, dict):
-                    quoted_media = self._collect_media_segments(quoted)
+                    quoted_media = await self._collect_media_segments(quoted)
                     # 去重：按已有图片 data 前缀 / file_ref 去重
                     seen_data = {m.get("data")[:64] for m in media if m.get("kind") == "image" and m.get("data")}
                     seen_ref = {m.get("file_ref") for m in media if m.get("kind") == "file"}
@@ -1861,7 +1881,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         message = kwargs.get("message") or {}
         user_id = extract_plain_id(self._extract_user(message))
         matched = kwargs.get("matched_groups") or {}
-        task_id = str(matched.get("id") or "").strip().lower()
+        task_id = str(kwargs.get("task_id") or matched.get("id") or "").strip().lower()
         if not task_id:
             await self.ctx.send.text("用法：/备忘删 <任务id>（id 见 /备忘查）", stream_id)
             return False, "缺少任务 id", 1

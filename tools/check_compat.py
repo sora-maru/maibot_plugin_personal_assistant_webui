@@ -82,10 +82,60 @@ def main():
     assert plugin.get_webui_config_schema(plugin_id=manifest.id, plugin_version=manifest.version)
     print(f"PASS upstream WebUI loader and SDK registration: {len(components)} components, all page bindings private and callable")
 
-    registry_source = (host_root / "src/plugin_runtime/capabilities/registry.py").read_text(encoding="utf-8")
+    registry_path = host_root / "src/plugin_runtime/capabilities/registry.py"
+    registry_tree = ast.parse(registry_path.read_text(encoding="utf-8"))
+    register_fn = next(
+        node for node in registry_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "register_capability_impls"
+    )
+    registered: set[str] = set()
+
+    def _eval_cap_expr(expr: ast.AST, env: dict[str, str]) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in env:
+            return env[expr.id]
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[str] = []
+            for value in expr.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append(value.value)
+                elif isinstance(value, ast.FormattedValue):
+                    piece = _eval_cap_expr(value.value, env)
+                    if piece is None:
+                        return None
+                    parts.append(piece)
+                else:
+                    return None
+            return "".join(parts)
+        return None
+
+    def _collect_registered(stmts: list[ast.stmt], env: dict[str, str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.iter, (ast.Tuple, ast.List)):
+                    items = [
+                        elt.value for elt in stmt.iter.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+                    for item in items:
+                        _collect_registered(stmt.body, {**env, stmt.target.id: item})
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                func_name = (
+                    call.func.id if isinstance(call.func, ast.Name)
+                    else call.func.attr if isinstance(call.func, ast.Attribute)
+                    else ""
+                )
+                if func_name in {"_register", "register_capability"} and call.args:
+                    cap_name = _eval_cap_expr(call.args[0], env)
+                    if cap_name:
+                        registered.add(cap_name)
+
+    _collect_registered(register_fn.body, {})
     for capability in manifest.capabilities:
-        assert f'"{capability}"' in registry_source, f"Capability missing in Host registry: {capability}"
-    print("PASS every declared capability exists in Host registry")
+        assert capability in registered, f"Capability missing in Host registry: {capability}"
+    print(f"PASS every declared capability exists in Host registry ({len(manifest.capabilities)}/{len(registered)} checked)")
     if args.run_tests:
         tests = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
         if not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful():

@@ -1,5 +1,17 @@
 # 更新日志 / Changelog
 
+## v1.4.0
+
+### 适配 MaiBot 1.4.10 与 SDK 2.24.0
+- 更新 Host 兼容范围为 **1.4.9–1.4.99**、SDK 兼容范围为 **2.23.0–2.24.99**，支持最新正式版 MaiBot 1.4.10（WebUI 1.10.10）及 Plugin SDK 2.23.x / 2.24.x。
+- 适配 MaiBot 1.4.10 入站 Hook（`chat.receive.after_process`）与命令消息默认 `include_binary_data=False` 的变更：声明并使用官方 `image.get_by_hash` 能力按哈希获取图片字节，缺失时回退原目录读取，避免图片附件丢失。
+- 引用消息查询 `message.get_by_id` 显式传入 `stream_id` 与 `include_binary_data=True`，并兼容回退 `image.get_by_hash` 拉取图片。
+- 修复 `/备忘 删 <id>` 转发调用未能读取显式传入 `task_id` 的问题。
+
+### 验证
+- 升级 `tools/check_compat.py` 对 Host 能力注册表的动态注册项解析，覆盖 `image.get_by_hash` 在内的全部 9 项声明能力。
+- 新增 3 项图片哈希能力与引用消息媒体单元测试（共 24 项），并对齐 MaiBot 1.4.10 flex viewport 布局与 `viewport` 尺寸通知完成桌面/手机浏览器验证。
+
 ## v1.3.0
 
 ### 适配 MaiBot 1.4.7

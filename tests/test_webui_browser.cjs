@@ -32,16 +32,25 @@ async function main() {
     host.on('pageerror', error => errors.push(error.message));
     host.on('console', message => {if(message.text().includes('Ignored call to'))errors.push(message.text());});
     await host.goto(url);
-    await host.setContent('<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%;display:block}</style><iframe id="plugin" sandbox="allow-scripts allow-forms"></iframe>');
+    await host.setContent('<style>html,body{margin:0;height:100%;display:flex;flex-direction:column}iframe{border:0;width:100%;flex:1;min-height:0;display:block}</style><iframe id="plugin" sandbox="allow-scripts allow-forms"></iframe>');
     const source = fs.readFileSync(path.join(hostRoot,'dashboard/src/lib/plugin-custom-page.ts'),'utf8').replace(/\r\n/g,'\n');
     const policyText = source.match(/const POLICY =([\s\S]*?)\n\nconst SDK/)[1];
     const policy = [...policyText.matchAll(/"([^"]*)"/g)].map(match=>match[1]).join('');
     const sdk = source.match(/const SDK = `([\s\S]*?)`\n\nexport function customPageDocument/)[1].replace('__MAIBOT_NONCE__','"test-nonce"');
     const document = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><script>${sdk}</script></head><body>${fs.readFileSync(path.join(root,'webui/index.html'),'utf8')}</body></html>`;
     await host.evaluate(document => {
+      const iframe = window.document.querySelector('iframe');
+      let activePort = null;
+      const sendViewport = () => {
+        if(!activePort)return;
+        const bounds = iframe.getBoundingClientRect();
+        activePort.postMessage({type:'viewport',top:Math.max(0,-bounds.top),height:Math.max(1,Math.min(bounds.bottom,window.innerHeight)-Math.max(0,bounds.top))});
+      };
+      window.addEventListener('resize', sendViewport);
       window.addEventListener('message', event => {
         if(event.data?.type!=='maibot:ready')return;
         const channel=new MessageChannel();
+        activePort=channel.port1;
         channel.port1.onmessage=async event=>{
           const message=event.data;if(!message.id)return;
           try{
@@ -50,8 +59,9 @@ async function main() {
           }catch(error){channel.port1.postMessage({id:message.id,error:error.message});}
         };
         event.source.postMessage({type:'maibot:connect',page:{layout:'viewport'},context:{language:'zh-CN',theme:'dark',dashboardStyle:'modern',styles:''},fonts:[]},'*',[channel.port2]);
+        sendViewport();
       });
-      window.document.querySelector('iframe').srcdoc=document;
+      iframe.srcdoc=document;
     }, document);
     const page = host.frameLocator('#plugin');
     await page.locator('#count').filter({hasText:'0 条'}).waitFor();

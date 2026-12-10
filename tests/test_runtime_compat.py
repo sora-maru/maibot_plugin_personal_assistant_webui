@@ -1,5 +1,6 @@
 """Exercise actual SDK proxies/config/decorators with controlled Host RPC responses."""
 import asyncio
+import base64
 import importlib.util
 import json
 import sys
@@ -28,6 +29,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.send_success = True
         self.stream_missing = False
         self.llm_error = False
+        self.image_by_hash = {}
+        self.image_cap_error = False
+        self.messages_by_id = {}
 
         async def rpc(method, plugin_id, payload):
             self.assertEqual(method, "cap.call")
@@ -44,6 +48,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if self.llm_error:
                     raise RuntimeError("controlled RPC error")
                 return {"success": True, "response": "到点提醒。", "model": "test-model"}
+            if capability == "image.get_by_hash":
+                if self.image_cap_error:
+                    raise RuntimeError("capability unavailable")
+                image_hash = str(args.get("hash") or "").strip().lower()
+                b64 = self.image_by_hash.get(image_hash)
+                if not b64:
+                    return {"success": True, "image": None}
+                return {"success": True, "image": {"hash": image_hash, "base64": b64, "relative_path": f"data/images/{image_hash}.png"}}
+            if capability == "message.get_by_id":
+                return {"success": True, "message": self.messages_by_id.get(str(args.get("message_id") or ""))}
             raise AssertionError(f"Unexpected capability: {capability}")
 
         self.plugin = module.create_plugin()
@@ -221,6 +235,64 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / "media").is_dir())
         await self.plugin.on_unload()
         self.assertTrue(self.plugin._tasks_path().is_file())
+
+    async def test_image_attachment_fetches_via_host_image_capability_when_binary_omitted(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+        encoded = base64.b64encode(png_bytes).decode("ascii")
+        self.image_by_hash["deadbeef"] = encoded
+        # MaiBot 1.4.10 chat.receive.after_process omits binary_data_base64 and sends only hash.
+        message = {
+            "stream_id": "stream-1",
+            "raw_message": [{"type": "image", "hash": "deadbeef", "name": "note.png"}],
+        }
+        media = await self.plugin._collect_media_with_reply(message)
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["kind"], "image")
+        self.assertEqual(media[0]["data"], encoded)
+        saved = await self.plugin._save_media_for_task("task-img", media)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(Path(saved[0]["path"]).read_bytes(), png_bytes)
+        self.assertIn(("image.get_by_hash", {"hash": "deadbeef"}), self.calls)
+
+    async def test_reply_media_requests_binary_data_and_falls_back_to_image_capability(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nquoted-png"
+        encoded = base64.b64encode(png_bytes).decode("ascii")
+        self.image_by_hash["cafe0001"] = encoded
+        self.messages_by_id["msg-42"] = {
+            "stream_id": "stream-9",
+            "raw_message": [{"type": "image", "hash": "cafe0001"}],
+        }
+        message = {
+            "stream_id": "stream-9",
+            "raw_message": [{"type": "reply", "data": {"target_message_id": "msg-42"}}],
+        }
+        media = await self.plugin._collect_media_with_reply(message)
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["data"], encoded)
+        lookup = next(args for name, args in self.calls if name == "message.get_by_id")
+        self.assertEqual(lookup["message_id"], "msg-42")
+        self.assertEqual(lookup["stream_id"], "stream-9")
+        self.assertTrue(lookup["include_binary_data"])
+        self.assertIn(("image.get_by_hash", {"hash": "cafe0001"}), self.calls)
+
+    async def test_image_hash_fallback_reads_legacy_images_dir_when_capability_unavailable(self):
+        self.image_cap_error = True
+        png_bytes = b"\x89PNG\r\n\x1a\nlegacy-disk"
+        legacy_dir = self.root / "data" / "plugins" / "github.sora-maru.personal-assistant-webui"
+        images_dir = self.root / "data" / "images"
+        legacy_dir.mkdir(parents=True)
+        images_dir.mkdir(parents=True)
+        (images_dir / "abcd1234.png").write_bytes(png_bytes)
+        self.plugin._set_context(PluginContext(
+            "github.sora-maru.personal-assistant-webui",
+            rpc_call=self.plugin.ctx._rpc_call,
+            paths=PluginPaths(data_dir=legacy_dir, runtime_dir=self.root / "runtime"),
+        ))
+        media = await self.plugin._collect_media_segments({
+            "raw_message": [{"type": "image", "hash": "abcd1234"}],
+        })
+        self.assertEqual(len(media), 1)
+        self.assertEqual(base64.b64decode(media[0]["data"]), png_bytes)
 
 
 if __name__ == "__main__":
