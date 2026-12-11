@@ -9,7 +9,7 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from maibot_sdk.context import PluginContext, PluginPaths
 
@@ -78,6 +78,214 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         task = self.plugin._tasks[0]
         task.update(remind_at=time.time() - 60, **changes)
         return task
+
+    def capture_message(self, *, platform="qq", stream="group-a", group="20001", user="10001", text="", media=None):
+        return {
+            "platform": platform, "stream_id": stream,
+            "message_info": {"user_info": {"user_id": user}, "group_info": {"group_id": group}},
+            "raw_message": ([{"type": "text", "data": text}] if text else []) + (media or []),
+        }
+
+    async def begin_capture(self, **changes):
+        values = dict(user_id="10001", group_id="20001", source_stream="group-a", platform="qq",
+                      initial_text="group note", media=[], reply_to="", channel_pref="auto",
+                      remind_ts=time.time() + 3600, now=datetime.now())
+        values.update(changes)
+        # Keep the Hook's intent decision controlled, but use actual SDK/media/persistence.
+        self.plugin._bot_ids_cache = {"99999"}
+        self.plugin._parse_intent = AsyncMock(return_value=(False, "", None, ""))
+        self.plugin._announce_result = AsyncMock()
+        self.addAsyncCleanup(self.plugin._clear_captures)
+        await self.plugin._begin_capture(**values)
+        return (values["platform"], values["source_stream"], values["group_id"], values["user_id"])
+
+    async def finish_capture(self, key):
+        # Skip the real 60-second delay, retaining the actual finalization and persistence.
+        timer = self.plugin._capture_timers[key]
+        timer.cancel()
+        await asyncio.gather(timer, return_exceptions=True)
+        with patch.object(module.asyncio, "sleep", new=AsyncMock()) as delay:
+            await self.plugin._finalize_capture(key)
+        delay.assert_awaited_once_with(self.plugin.config.reminder.capture_window_sec)
+
+    def test_capture_key_normalizes_identity(self):
+        self.assertEqual(module._capture_key(" QQ ", " Stream-A ", " Group-A ", " QQ:10001 "),
+                         ("qq", "Stream-A", "Group-A", "10001"))
+        for platform in (None, "", "   "):
+            self.assertEqual(module._capture_key(platform, "s", None, 10001), ("qq", "s", "", "10001"))
+
+    async def test_group_capture_does_not_intercept_private_text_image_or_file(self):
+        key = await self.begin_capture()
+        for text, media in [
+            ("private secret", []),
+            ("", [{"type": "image", "hash": "private-image"}]),
+            ("", [{"type": "file", "data": {"file_ref": "secret-file", "name": "private.txt"}}]),
+        ]:
+            with self.subTest(text=text, media=media):
+                result = await self.plugin.hook_receive(message=self.capture_message(
+                    stream="private", group="", text=text, media=media))
+                self.assertIsNone(result)
+        self.assertEqual(self.plugin._captures[key]["text_parts"], ["group note"])
+        self.assertEqual(self.plugin._captures[key]["media"], [])
+        self.assertFalse(any(name == "image.get_by_hash" for name, _ in self.calls))
+        await self.finish_capture(key)
+        task = self.plugin._tasks[0]
+        self.assertEqual((task["task_text"], task["source_stream"], task["group_id"], task["media"]),
+                         ("group note", "group-a", "20001", []))
+        self.plugin._announce_result.assert_awaited_once_with("group-a", "10001", task, "")
+
+    async def test_capture_rejects_other_group_or_stream_independently(self):
+        key = await self.begin_capture()
+        for stream, group in [("group-b", "20002"), ("group-a", "20002"), ("group-b", "20001")]:
+            with self.subTest(stream=stream, group=group):
+                self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(
+                    stream=stream, group=group, text="other group secret")))
+        await self.finish_capture(key)
+        self.assertEqual(self.plugin._tasks[0]["task_text"], "group note")
+
+    async def test_capture_rejects_other_platform_or_user(self):
+        key = await self.begin_capture()
+        for changes in ({"platform": "qq_official"}, {"user": "10002"}):
+            with self.subTest(**changes):
+                self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(
+                    text="other identity secret", **changes)))
+        await self.finish_capture(key)
+        self.assertEqual(self.plugin._tasks[0]["task_text"], "group note")
+        self.assertEqual(self.plugin._tasks[0]["source_platform"], "qq")
+
+    async def test_same_session_text_and_image_are_captured_and_persisted(self):
+        key = await self.begin_capture()
+        png = b"\x89PNG\r\n\x1a\nsame-session"
+        self.image_by_hash["abcd"] = base64.b64encode(png).decode("ascii")
+        self.assertEqual(await self.plugin.hook_receive(message=self.capture_message(
+            platform=" QQ ", stream=" group-a ", group=" 20001 ", user="qq:10001", text="extra details")),
+            {"action": "abort"})
+        self.assertEqual(await self.plugin.hook_receive(message=self.capture_message(
+            media=[{"type": "image", "hash": "abcd", "name": "note.png"}])), {"action": "abort"})
+        self.assertEqual(self.plugin._captures[key]["text_parts"], ["group note", "extra details"])
+        self.assertEqual(len(self.plugin._captures[key]["media"]), 1)
+        await self.finish_capture(key)
+        await self.plugin._load_tasks()
+        task = self.plugin._tasks[0]
+        self.assertEqual(task["task_text"], "group note\nextra details")
+        self.assertEqual(Path(task["media"][0]["path"]).read_bytes(), png)
+        self.assertFalse(self.plugin._captures)
+        self.assertFalse(self.plugin._capture_timers)
+
+    async def test_same_user_group_and_private_capture_complete_independently(self):
+        group_key = await self.begin_capture()
+        group_timer = self.plugin._capture_timers[group_key]
+        # Open the private window through the real Hook creation path.
+        self.plugin._parse_intent.return_value = (True, "private note", None, "auto")
+        self.assertEqual(await self.plugin.hook_receive(message=self.capture_message(
+            stream="private", group="", text="start private note")), {"action": "abort"})
+        private_key = ("qq", "private", "", "10001")
+        self.assertEqual(set(self.plugin._captures), {group_key, private_key})
+        self.assertIs(self.plugin._capture_timers[group_key], group_timer)
+        self.assertFalse(group_timer.cancelled())
+        for stream, group, text in [("group-a", "20001", "group extra"), ("private", "", "private extra")]:
+            self.assertEqual(await self.plugin.hook_receive(message=self.capture_message(
+                stream=stream, group=group, text=text)), {"action": "abort"})
+        self.plugin._extract_reminder_from_text = AsyncMock(return_value=("private note\nprivate extra", time.time() + 3600))
+        await self.finish_capture(private_key)
+        self.assertIn(group_key, self.plugin._captures)
+        await self.finish_capture(group_key)
+        await self.plugin._load_tasks()
+        tasks = {task["source_stream"]: task for task in self.plugin._tasks}
+        self.assertEqual(tasks["group-a"]["task_text"], "group note\ngroup extra")
+        self.assertEqual(tasks["private"]["task_text"], "private note\nprivate extra")
+        self.assertEqual(tasks["private"]["group_id"], "")
+        self.assertEqual([call.args[0] for call in self.plugin._announce_result.await_args_list], ["private", "group-a"])
+
+    async def test_parallel_platform_captures_do_not_replace_timers(self):
+        first = await self.begin_capture()
+        timer = self.plugin._capture_timers[first]
+        second = await self.begin_capture(platform="qq_official", initial_text="official note")
+        self.assertIs(self.plugin._capture_timers[first], timer)
+        await self.finish_capture(first)
+        self.assertIn(second, self.plugin._captures)
+        await self.finish_capture(second)
+        self.assertEqual({task["source_platform"]: task["task_text"] for task in self.plugin._tasks},
+                         {"qq": "group note", "qq_official": "official note"})
+
+    async def test_capture_checks_each_recorded_identity_field(self):
+        key = await self.begin_capture()
+        cap = self.plugin._captures[key]
+        for field in ("platform", "source_stream", "group_id", "user_id"):
+            with self.subTest(field=field):
+                original = cap[field]
+                cap[field] = "mismatch"
+                self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(text="must pass")))
+                cap[field] = original
+        self.assertEqual(cap["text_parts"], ["group note"])
+
+    async def test_expired_capture_does_not_intercept_supplement(self):
+        key = await self.begin_capture(now=datetime.now() - timedelta(seconds=61))
+        self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(text="too late")))
+        await self.finish_capture(key)
+        self.assertEqual(self.plugin._tasks[0]["task_text"], "group note")
+
+    async def test_unload_and_config_disable_clear_captures_and_timers(self):
+        for action in ("unload", "disable"):
+            with self.subTest(action=action):
+                await self.begin_capture()
+                await self.begin_capture(group_id="", source_stream="private")
+                timers = list(self.plugin._capture_timers.values())
+                if action == "unload":
+                    await self.plugin.on_unload()
+                else:
+                    self.plugin._apply_in_memory_config("plugin", "enabled", False)
+                    await self.plugin.on_config_update("self", {}, "test")
+                self.assertEqual(self.plugin._captures, {})
+                self.assertEqual(self.plugin._capture_timers, {})
+                self.assertTrue(all(timer.done() for timer in timers))
+                self.assertEqual(self.plugin._tasks, [])
+
+    async def test_command_disable_clears_captures(self):
+        await self.begin_capture()
+        self.plugin._is_command_authorized = AsyncMock(return_value=True)
+        self.plugin._persist_config_field = AsyncMock(return_value=True)
+        result = await self.plugin.cmd_switch(False, stream_id="group-a", message={})
+        self.assertTrue(result[0])
+        self.assertFalse(self.plugin.config.plugin.enabled)
+        self.assertFalse(self.plugin._captures)
+        self.assertFalse(self.plugin._capture_timers)
+
+    async def test_restarting_same_session_replaces_only_its_capture(self):
+        key = await self.begin_capture()
+        old = self.plugin._capture_timers[key]
+        other = await self.begin_capture(source_stream="private", group_id="")
+        await self.begin_capture(initial_text="replacement")
+        await asyncio.gather(old, return_exceptions=True)
+        self.assertIn(other, self.plugin._captures)
+        await self.finish_capture(key)
+        self.assertEqual(self.plugin._tasks[0]["task_text"], "replacement")
+
+    async def test_media_lookup_cannot_append_to_replaced_or_disabled_capture(self):
+        for action in ("replace", "disable", "expire"):
+            with self.subTest(action=action):
+                key = await self.begin_capture()
+                cap = self.plugin._captures[key]
+
+                async def collect(_message):
+                    if action == "replace":
+                        await self.begin_capture(initial_text="replacement")
+                    elif action == "disable":
+                        self.plugin._apply_in_memory_config("plugin", "enabled", False)
+                        await self.plugin.on_config_update("self", {}, "test")
+                    else:
+                        cap["start_ts"] = time.time() - 61
+                    return [{"kind": "image", "data": "late image"}]
+
+                self.plugin._collect_media_with_reply = collect
+                self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(text="late text")))
+                self.assertEqual(cap["text_parts"], ["group note"])
+                self.assertEqual(cap["media"], [])
+                if action == "replace":
+                    self.assertEqual(self.plugin._captures[key]["text_parts"], ["replacement"])
+                    self.assertEqual(self.plugin._captures[key]["media"], [])
+                await self.plugin._clear_captures()
+                self.plugin._apply_in_memory_config("plugin", "enabled", True)
 
     async def test_real_sdk_components_and_defaults(self):
         self.assertEqual(self.plugin.config.reminder.max_tasks_per_user, 20)

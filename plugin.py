@@ -240,6 +240,16 @@ def extract_plain_id(value: Any) -> str:
     return text.strip()
 
 
+def _capture_key(platform: Any, source_stream: Any, group_id: Any, user_id: Any) -> tuple[str, str, str, str]:
+    """规范化收集窗口所属会话；流和群标识保留大小写以免混淆会话。"""
+    return (
+        str(platform or "").strip().lower() or "qq",
+        str(source_stream or "").strip(),
+        str(group_id or "").strip(),
+        extract_plain_id(user_id),
+    )
+
+
 def parse_size_bytes(value: Any) -> int:
     """把文件大小解析成字节数（兼容 int / "1024" / "1.5MB" / "300KB" / "2GB"）。
 
@@ -377,10 +387,9 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         self._tasks: list[dict[str, Any]] = []
         self._tasks_lock = asyncio.Lock()
         self._scheduler_task: asyncio.Task | None = None
-        # 进行中的任务收集：user_id -> capture dict
-        self._captures: dict[str, dict[str, Any]] = {}
-        # 收集窗口定时器：user_id -> asyncio.Task
-        self._capture_timers: dict[str, asyncio.Task] = {}
+        # 按平台、消息流、群号、用户隔离收集内容和定时器。
+        self._captures: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._capture_timers: dict[tuple[str, str, str, str], asyncio.Task] = {}
         self._bot_ids_cache: set[str] | None = None
         self._personality_cache: dict[str, str] | None = None
         self._reject_logged = False
@@ -404,12 +413,8 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         )
 
     async def on_unload(self) -> None:
+        await self._clear_captures()
         await self._stop_scheduler()
-        timers = list(self._capture_timers.values())
-        for t in timers:
-            t.cancel()
-        await asyncio.gather(*timers, return_exceptions=True)
-        self._capture_timers.clear()
         await self._save_tasks()
         self.ctx.logger.info("个人备忘助手已卸载")
 
@@ -421,6 +426,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             if self.config.plugin.enabled and self._scheduler_task is None:
                 self._start_scheduler()
             elif not self.config.plugin.enabled:
+                await self._clear_captures()
                 await self._stop_scheduler()
         elif scope == "bot":
             self._personality_cache = None
@@ -1006,6 +1012,14 @@ class PersonalAssistantPlugin(MaiBotPlugin):
 
     # ==================== 收集窗口 ====================
 
+    async def _clear_captures(self) -> None:
+        timers = list(self._capture_timers.values())
+        self._captures.clear()
+        self._capture_timers.clear()
+        for timer in timers:
+            timer.cancel()
+        await asyncio.gather(*timers, return_exceptions=True)
+
     async def _begin_capture(
         self,
         *,
@@ -1021,6 +1035,8 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         now: datetime,
     ) -> None:
         """艾特 bot 后开启收集窗口：等待用户补充描述，然后创建任务。"""
+        key = _capture_key(platform, source_stream, group_id, user_id)
+        platform, source_stream, group_id, user_id = key
         capture = {
             "user_id": user_id,
             "group_id": group_id,
@@ -1034,37 +1050,38 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             "start_ts": now.timestamp(),
             "started_text": initial_text,
         }
-        self._captures[user_id] = capture
+        self._captures[key] = capture
         # 取消旧定时器
-        old = self._capture_timers.pop(user_id, None)
+        old = self._capture_timers.pop(key, None)
         if old and not old.done():
             old.cancel()
-        timer = asyncio.create_task(self._finalize_capture(user_id), name=f"memo_capture_{user_id[:8]}")
-        self._capture_timers[user_id] = timer
+        timer = asyncio.create_task(self._finalize_capture(key), name=f"memo_capture_{user_id[:8]}")
+        self._capture_timers[key] = timer
         self.ctx.logger.info("备忘收集开始：user=%s，窗口 %.0f 秒", user_id, self.config.reminder.capture_window_sec)
 
-    def _append_capture_text(self, user_id: str, text: str) -> None:
-        cap = self._captures.get(user_id)
+    def _append_capture_text(self, key: tuple[str, str, str, str], text: str) -> None:
+        cap = self._captures.get(key)
         if cap and text:
             cap["text_parts"].append(text)
 
-    def _append_capture_media(self, user_id: str, media: list[dict[str, Any]]) -> None:
-        cap = self._captures.get(user_id)
+    def _append_capture_media(self, key: tuple[str, str, str, str], media: list[dict[str, Any]]) -> None:
+        cap = self._captures.get(key)
         if cap and media:
             cap["media"].extend(media)
 
-    async def _finalize_capture(self, user_id: str) -> None:
+    async def _finalize_capture(self, key: tuple[str, str, str, str]) -> None:
         """收集窗口结束后确定任务。"""
         try:
             await asyncio.sleep(self.config.reminder.capture_window_sec)
         except asyncio.CancelledError:
             return
-        cap = self._captures.pop(user_id, None)
-        self._capture_timers.pop(user_id, None)
+        cap = self._captures.pop(key, None)
+        self._capture_timers.pop(key, None)
         if cap is None:
             return
         if not self.config.plugin.enabled:
             return
+        user_id = cap["user_id"]
         now = datetime.now()
         full_text = "\n".join(p for p in cap["text_parts"] if p).strip() or cap.get("started_text") or ""
         # 优先用进入收集窗口时已识别的时间，避免结束重新提取 LLM 偶发失败
@@ -1401,24 +1418,34 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         if await self._is_bot_message(message):
             return None
 
-        user_id = extract_plain_id(self._extract_user(message))
-        group_id = self._extract_group(message)
-        stream_id = self._extract_stream(message)
-        platform = self._extract_platform(message)
+        key = _capture_key(
+            self._extract_platform(message), self._extract_stream(message),
+            self._extract_group(message), self._extract_user(message),
+        )
+        platform, stream_id, group_id, user_id = key
         if not user_id or not stream_id:
             return None
 
         now = datetime.now()
 
         # 收集窗口内的补充消息：并入已有 capture，并拦截（不让 planner 处理）
-        cap = self._captures.get(user_id)
-        if cap is not None and now.timestamp() - float(cap.get("start_ts") or 0) < self.config.reminder.capture_window_sec:
+        cap = self._captures.get(key)
+        if (cap is not None
+                and cap.get("platform") == platform
+                and cap.get("source_stream") == stream_id
+                and cap.get("group_id") == group_id
+                and cap.get("user_id") == user_id
+                and now.timestamp() - float(cap.get("start_ts") or 0) < self.config.reminder.capture_window_sec):
             text = message_text(message)
-            if text:
-                self._append_capture_text(user_id, text)
             media = await self._collect_media_with_reply(message)
+            # 读取媒体会让出执行权：窗口可能已结束、被替换或因停用被清空。
+            if (not self.config.plugin.enabled or self._captures.get(key) is not cap
+                    or datetime.now().timestamp() - float(cap.get("start_ts") or 0) >= self.config.reminder.capture_window_sec):
+                return None
+            if text:
+                self._append_capture_text(key, text)
             if media:
-                self._append_capture_media(user_id, media)
+                self._append_capture_media(key, media)
             return {"action": "abort"}
 
         # 是 /备忘 指令？Command 组件会处理，hook 放行（走命令链，不拦截）
@@ -1839,6 +1866,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         if new_state:
             self._start_scheduler()
         else:
+            await self._clear_captures()
             await self._stop_scheduler()
         text = f"备忘插件已{'开启' if new_state else '关闭'}" + ("" if ok else "（config.toml 写入失败，仅本次生效）")
         await self.ctx.send.text(text, stream_id)

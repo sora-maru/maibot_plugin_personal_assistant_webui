@@ -37,7 +37,7 @@ def main():
     # Fixed timestamps make an unchanged commit reproducibly packageable.
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
         for name, content in sorted(files.items()):
-            info = zipfile.ZipInfo(f"{PREFIX}/{name}", date_time=(2026, 12, 10, 0, 0, 0))
+            info = zipfile.ZipInfo(f"{PREFIX}/{name}", date_time=(2026, 12, 11, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             output.writestr(info, content)
