@@ -27,6 +27,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         self.calls = []
         self.send_success = True
+        self.post_delivery_errors = []
         self.stream_missing = False
         self.llm_error = False
         self.image_by_hash = {}
@@ -43,7 +44,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if capability.startswith("chat.get_stream_by_"):
                 return {"success": True, "stream": None if self.stream_missing else {"stream_id": "target-session"}}
             if capability.startswith("send."):
-                return {"success": self.send_success, "sent": self.send_success, "message_id": "delivered-id"}
+                receipt = {"success": self.send_success, "sent": self.send_success, "message_id": "delivered-id"}
+                if self.post_delivery_errors:
+                    receipt["post_delivery_errors"] = self.post_delivery_errors
+                return receipt
             if capability == "llm.generate":
                 if self.llm_error:
                     raise RuntimeError("controlled RPC error")
@@ -332,7 +336,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rows[0]["repeat_daily"])
 
     async def test_validation_rejects_bad_time_and_missing_group(self):
-        for value in (float("nan"), float("inf"), time.time() - 60):
+        for value in (float("nan"), float("inf"), 10 ** 400, time.time() - 60):
             with self.assertRaises(ValueError):
                 await self.plugin.web_create_task(self.payload(remind_at=value))
         with self.assertRaises(ValueError):
@@ -361,6 +365,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["status"], "pending")
         self.assertEqual(datetime.fromtimestamp(task["remind_at"]), scheduled + timedelta(days=1))
         self.assertEqual(len(self.plugin._tasks), 1)
+
+    async def test_direct_post_delivery_errors_warn_without_retry(self):
+        task = await self.due_task()
+        receipt = {"sent": True, "message_id": "direct-id", "post_delivery_errors": ["store", "callback"]}
+        with patch.object(self.plugin.ctx.send, "text", new=AsyncMock(return_value=receipt)) as send:
+            with self.assertLogs(self.plugin.ctx.logger, level="WARNING") as logs:
+                await self.plugin._tick()
+                await self.plugin._tick()
+            send.assert_awaited_once()
+        self.assertEqual(len(logs.output), 1)
+        for detail in ("direct-id", "store", "callback"):
+            self.assertIn(detail, logs.output[0])
+        self.assertEqual(task["last_status"], "done")
+        self.assertGreater(task["remind_at"], time.time())
+        module.create_plugin()._require_sent(receipt)
+
+    async def test_sdk_proxy_post_delivery_errors_keep_daily_success(self):
+        self.post_delivery_errors = ["store"]
+        task = await self.due_task()
+        scheduled = datetime.fromtimestamp(task["remind_at"])
+        await self.plugin._tick()
+        await self.plugin._tick()
+        self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.custom", "send.text"])
+        self.assertEqual((task["last_status"], task["status"]), ("done", "pending"))
+        self.assertEqual(datetime.fromtimestamp(task["remind_at"]), scheduled + timedelta(days=1))
 
     async def test_failed_receipt_is_not_recorded_as_success(self):
         self.send_success = False
@@ -401,6 +430,57 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(await self.plugin._cleanup_expired_tasks(), 1)
         self.assertEqual([item["id"] for item in self.plugin._tasks], [task["id"], "sending"])
+
+    async def test_invalid_persisted_time_does_not_block_another_group(self):
+        for invalid in ("bad-ts", float("nan"), float("inf"), float("-inf"), None, [], True, 10 ** 400):
+            with self.subTest(invalid=invalid):
+                self.calls.clear()
+                tasks = [
+                    {"id": "broken", "status": "pending", "group_id": "20002", "user_id": "10002",
+                     "remind_at": invalid, "repeat_daily": True},
+                    {"id": "valid", "status": "pending", "group_id": "20001", "user_id": "10001",
+                     "remind_at": time.time() - 60, "task_text": "喝水", "channel_pref": "group"},
+                ]
+                self.plugin._tasks_path().write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+                await self.plugin._load_tasks()
+                result = await self.plugin.web_list_tasks()
+                json.dumps(result, allow_nan=False)
+                self.assertEqual([row["id"] for row in result["tasks"]], ["valid", "broken"])
+                self.assertIsNone(result["tasks"][1]["remind_at"])
+                with self.assertLogs(self.plugin.ctx.logger, level="WARNING") as logs:
+                    await self.plugin._tick()
+                    await self.plugin._tick()
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("broken", logs.output[0])
+                groups = [args["group_id"] for name, args in self.calls if name == "chat.get_stream_by_group_id"]
+                self.assertEqual(groups, ["20001"])
+                self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.custom", "send.text"])
+                self.assertEqual([(item["id"], item["status"]) for item in self.plugin._tasks], [("broken", "pending")])
+                await self.plugin.web_update_task("broken", self.payload())
+                self.assertGreater((await self.plugin.web_list_tasks())["tasks"][0]["remind_at"], time.time())
+
+    async def test_invalid_time_is_visible_in_commands_but_not_expired(self):
+        message = {"user_id": "10001"}
+        task = await self.due_task()
+        snapshot = dict(task)
+        task["remind_at"] = "bad-ts"
+        await self.plugin._fire_reminder(snapshot)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(task["status"], "pending")
+        self.plugin._is_command_authorized = AsyncMock(return_value=True)
+        for command in (self.plugin.cmd_list, self.plugin.cmd_admin_all):
+            _, text, _ = await command(message=message, stream_id="group-a")
+            self.assertIn("时间无效", text)
+        result = await self.plugin.tool_list_mine(message=message)
+        self.assertEqual(result["tasks"][0]["remind_at"], "时间无效")
+        await self.plugin.cmd_admin_clean("expired", message=message, stream_id="group-a")
+        self.assertEqual(self.plugin._tasks, [task])
+
+    async def test_cleanup_skips_invalid_time_and_removes_expired_task(self):
+        self.plugin._tasks = [{"id": "broken", "status": "done", "remind_at": "bad-ts"},
+                              {"id": "expired", "status": "done", "remind_at": 1}]
+        self.assertEqual(await self.plugin._cleanup_expired_tasks(), 1)
+        self.assertEqual([item["id"] for item in self.plugin._tasks], ["broken"])
 
     async def test_edit_and_delete_refuse_task_already_sending(self):
         task = await self.due_task()

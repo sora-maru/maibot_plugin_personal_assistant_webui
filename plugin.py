@@ -93,7 +93,7 @@ class PluginSectionConfig(PluginConfigBase):
     )
     config_version: str = Field(
         default=SUPPORTED_CONFIG_VERSION,
-        description="配置版本（与插件版本同步）",
+        description="配置文件的格式版本",
         json_schema_extra={**_ui("配置版本", "勿改"), "hidden": True, "disabled": True},
     )
 
@@ -107,8 +107,8 @@ class ReminderSectionConfig(PluginConfigBase):
 
     default_channel: Literal["auto", "private", "group"] = Field(
         default="auto",
-        description="默认提醒渠道：auto=有私聊则私聊否则群聊@；private=仅私聊（无好友提示并转群聊@）；group=仅群聊@",
-        json_schema_extra=_ui("默认渠道", "auto/private/group"),
+        description="自动时优先在原会话提醒；指定私聊但私聊不可用时，尝试转到原群提醒。",
+        json_schema_extra=_ui("默认渠道", "自动、私聊或群聊"),
     )
     max_delay_hours: float = Field(
         default=24.0,
@@ -126,7 +126,7 @@ class ReminderSectionConfig(PluginConfigBase):
         default=_DEFAULT_CAPTURE_WINDOW,
         ge=5.0,
         le=600.0,
-        description="艾特 bot 后收集用户补充描述的时间窗口（秒）",
+        description="艾特机器人后收集用户补充描述的时间窗口（秒）",
         json_schema_extra=_ui("收集窗口(秒)", "用户分几条消息描述任务时的等待时间"),
     )
     poll_interval_sec: float = Field(
@@ -173,10 +173,10 @@ class PromptSectionConfig(PluginConfigBase):
             '{"is_task": true/false, "channel": 0/1/2}'
         ),
         description=(
-            "艾特 bot 时的任务意图识别提示词（回复模型）。channel：0=未指定，1=群聊，2=私聊。"
-            "channel=2（私聊）时若用户没有已有的私聊流会失败，插件仍会走群聊@提醒。"
+            "艾特机器人时的任务意图识别提示词（回复模型）。渠道编号：0 为未指定，1 为群聊，2 为私聊。"
+            "指定私聊但私聊不可用时，尝试转到原群提醒。"
         ),
-        json_schema_extra=_ui("意图识别提示词", "回复模型判断是否备忘任务及渠道；channel 2 私聊无流则回退群聊"),
+        json_schema_extra=_ui("意图识别提示词", "回复模型判断是否需要创建备忘任务，并识别提醒渠道"),
     )
     reminder_style: str = Field(
         default=(
@@ -230,6 +230,30 @@ class MemoConfig(PluginConfigBase):
 
 
 # ==================== 工具函数 ====================
+
+
+def _safe_remind_at(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        timestamp = float(value)
+        if not math.isfinite(timestamp):
+            return None
+        datetime.fromtimestamp(timestamp)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return timestamp
+
+
+def _reminder_deadline(task: dict[str, Any]) -> float:
+    """无效时间仅在比较时视为无限远，避免误触发或误清理。"""
+    timestamp = _safe_remind_at(task.get("remind_at"))
+    return timestamp if timestamp is not None else math.inf
+
+
+def _format_reminder_time(task: dict[str, Any], pattern: str = "%m-%d %H:%M") -> str:
+    timestamp = _safe_remind_at(task.get("remind_at"))
+    return datetime.fromtimestamp(timestamp).strftime(pattern) if timestamp is not None else "时间无效"
 
 
 def extract_plain_id(value: Any) -> str:
@@ -385,6 +409,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         super().__init__()
         self._plugin_dir = os.path.dirname(os.path.abspath(__file__))
         self._tasks: list[dict[str, Any]] = []
+        self._invalid_reminder_ids: set[str] = set()
         self._tasks_lock = asyncio.Lock()
         self._scheduler_task: asyncio.Task | None = None
         # 按平台、消息流、群号、用户隔离收集内容和定时器。
@@ -444,6 +469,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         return self._data_dir() / "media" / task_id
 
     async def _load_tasks(self) -> None:
+        self._invalid_reminder_ids.clear()
         path = self._tasks_path()
         if not path.exists():
             self._tasks = []
@@ -493,7 +519,6 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             selected_repeat = "all"
         async with self._tasks_lock:
             tasks = [dict(item) for item in self._tasks if isinstance(item, dict)]
-        tasks.sort(key=lambda item: float(item.get("remind_at") or 0))
         rows = []
         for item in tasks:
             state = str(item.get("status") or "pending")
@@ -511,13 +536,14 @@ class PersonalAssistantPlugin(MaiBotPlugin):
                 "group_id": str(item.get("group_id") or "")[:80],
                 "source_platform": str(item.get("source_platform") or "qq"),
                 "created_at": float(item.get("created_at") or 0),
-                "remind_at": float(item.get("remind_at") or 0),
+                "remind_at": _safe_remind_at(item.get("remind_at")),
                 "status": state,
                 "channel": str(item.get("channel_pref") or "auto"),
                 "repeat_daily": is_daily,
                 "last_status": str(item.get("last_status") or ""),
                 "media_count": len(item.get("media") or []),
             })
+        rows.sort(key=lambda row: (row["remind_at"] is None, row["remind_at"]))
         return {"tasks": rows[:500], "total": len(rows), "truncated": len(rows) > 500}
 
     @staticmethod
@@ -548,11 +574,10 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             raise ValueError("群聊提醒需要填写群号或平台群组 ID")
         if not isinstance(repeat_daily, bool):
             raise ValueError("每日重复选项无效")
-        try:
-            remind_at = float(values.get("remind_at", current.get("remind_at") if current else 0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("提醒时间无效") from exc
-        if not math.isfinite(remind_at) or remind_at <= time.time():
+        remind_at = _safe_remind_at(values.get("remind_at", current.get("remind_at") if current else None))
+        if remind_at is None:
+            raise ValueError("提醒时间无效")
+        if remind_at <= time.time():
             raise ValueError("提醒时间必须晚于当前时间")
         return {"task_text": text, "user_id": user_id, "group_id": group_id, "source_platform": platform,
                 "channel_pref": channel, "repeat_daily": repeat_daily, "remind_at": remind_at}
@@ -700,7 +725,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         async with self._tasks_lock:
             expired = [t for t in self._tasks if not t.get("repeat_daily")
                        and t.get("status") in {_STATUS_DONE, _STATUS_FAILED, _STATUS_REJECTED}
-                       and float(t.get("remind_at") or 0) <= now]
+                       and _reminder_deadline(t) <= now]
             if not expired:
                 return 0
             victim_ids = {id(t) for t in expired}
@@ -716,7 +741,20 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             return
         now = time.time()
         async with self._tasks_lock:
-            due = [t for t in self._tasks if t.get("status") == _STATUS_PENDING and float(t.get("remind_at") or 0) <= now]
+            due = []
+            invalid_ids = set()
+            for task in self._tasks:
+                if task.get("status") != _STATUS_PENDING:
+                    continue
+                timestamp = _safe_remind_at(task.get("remind_at"))
+                if timestamp is None:
+                    task_id = str(task.get("id") or "未知")
+                    invalid_ids.add(task_id)
+                    if task_id not in self._invalid_reminder_ids:
+                        self.ctx.logger.warning("备忘：任务 %s 的 remind_at 无效，已跳过提醒", task_id)
+                elif timestamp <= now:
+                    due.append(task)
+            self._invalid_reminder_ids = invalid_ids
         for task in due:
             await self._fire_reminder(task)
 
@@ -1293,11 +1331,17 @@ class PersonalAssistantPlugin(MaiBotPlugin):
                 result = await self.ctx.send.text(part, stream_id, return_details=True)
                 self._require_sent(result)
 
-    @staticmethod
-    def _require_sent(result: Any) -> None:
-        """SDK 2.23+ 将 Host 发送失败解包为布尔值或 sent=false。"""
+    def _require_sent(self, result: Any) -> None:
+        """平台确认送达后，入库或回调错误只告警，不改变发送结果。"""
         if result is not True and not (isinstance(result, dict) and result.get("sent") is True):
             raise RuntimeError("平台未确认消息发送成功")
+        if isinstance(result, dict) and result.get("post_delivery_errors"):
+            try:
+                logger = self.ctx.logger
+            except (AttributeError, RuntimeError):
+                return
+            logger.warning("备忘消息已送达，但后续处理异常：message_id=%s，post_delivery_errors=%s",
+                           result.get("message_id"), result["post_delivery_errors"])
 
     async def _announce_result(self, stream_id: str, user_id: str, task: dict[str, Any] | None, reject: str) -> None:
         """向用户反馈任务创建结果（成功后连同附件图一起回发）。"""
@@ -1583,7 +1627,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         async with self._tasks_lock:
             current = next((item for item in self._tasks if item.get("id") == task_id), None)
             if (current is None or current.get("status") != _STATUS_PENDING
-                    or float(current.get("remind_at") or 0) > time.time()):
+                    or _reminder_deadline(current) > time.time()):
                 return
             current["status"] = "sending"
             task = current
@@ -1881,16 +1925,15 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         stream_id = str(kwargs.get("stream_id") or "")
         message = kwargs.get("message") or {}
         user_id = extract_plain_id(self._extract_user(message))
-        now_ts = time.time()
         async with self._tasks_lock:
             mine = [t for t in self._tasks if t.get("user_id") == user_id and t.get("status") == _STATUS_PENDING]
-            mine.sort(key=lambda t: float(t.get("remind_at") or 0))
+            mine.sort(key=_reminder_deadline)
         if not mine:
             text = "你还没有待办的备忘任务。"
         else:
             lines = [f"你有 {len(mine)} 条待办备忘："]
             for t in mine[:10]:
-                remind_str = datetime.fromtimestamp(float(t.get("remind_at") or now_ts)).strftime("%m-%d %H:%M")
+                remind_str = _format_reminder_time(t)
                 lines.append(f"· {remind_str} {str(t.get('task_text') or '')[:40]}（{t['id'][:8]}）")
             text = "\n".join(lines)
         await self.ctx.send.text(text, stream_id)
@@ -1944,14 +1987,14 @@ class PersonalAssistantPlugin(MaiBotPlugin):
         now_ts = time.time()
         async with self._tasks_lock:
             tasks = [t for t in self._tasks if t.get("status") == _STATUS_PENDING]
-            tasks.sort(key=lambda t: float(t.get("remind_at") or 0))
+            tasks.sort(key=_reminder_deadline)
         if not tasks:
             text = "当前没有待办的备忘任务。"
         else:
             lines = [f"当前共有 {len(tasks)} 条待办备忘："]
             for t in tasks:
                 created = datetime.fromtimestamp(float(t.get("created_at") or now_ts)).strftime("%m-%d %H:%M")
-                remind = datetime.fromtimestamp(float(t.get("remind_at") or now_ts)).strftime("%m-%d %H:%M")
+                remind = _format_reminder_time(t)
                 lines.append(f"· user={t.get('user_id')} 创建={created} 截止={remind}（{t['id'][:8]}）")
             text = "\n".join(lines)
         await self.ctx.send.text(text, stream_id)
@@ -1977,7 +2020,7 @@ class PersonalAssistantPlugin(MaiBotPlugin):
             if clean_all:
                 victims = list(self._tasks)
             else:
-                victims = [t for t in self._tasks if float(t.get("remind_at") or 0) <= now]
+                victims = [t for t in self._tasks if _reminder_deadline(t) <= now]
             if not victims:
                 await self.ctx.send.text("没有需要清理的备忘任务。", stream_id)
                 return True, "没有需要清理", 2
@@ -2032,15 +2075,14 @@ class PersonalAssistantPlugin(MaiBotPlugin):
     async def tool_list_mine(self, stream_id: str = "", **kwargs: Any) -> dict[str, Any]:
         message = kwargs.get("message") or {}
         user_id = extract_plain_id(self._extract_user(message))
-        now_ts = time.time()
         async with self._tasks_lock:
             mine = [t for t in self._tasks if t.get("user_id") == user_id and t.get("status") == _STATUS_PENDING]
-            mine.sort(key=lambda t: float(t.get("remind_at") or 0))
+            mine.sort(key=_reminder_deadline)
         items = [
             {
                 "id": t["id"][:8],
                 "task": str(t.get("task_text") or "")[:80],
-                "remind_at": datetime.fromtimestamp(float(t.get("remind_at") or now_ts)).strftime("%Y-%m-%d %H:%M"),
+                "remind_at": _format_reminder_time(t, "%Y-%m-%d %H:%M"),
             }
             for t in mine[:10]
         ]

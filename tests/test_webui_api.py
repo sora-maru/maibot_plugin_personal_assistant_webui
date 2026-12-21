@@ -38,7 +38,8 @@ class WebUITests(unittest.TestCase):
         root = Path(__file__).parents[1]
         manifest = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
         webui = json.loads((root / "webui.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.4.1")
+        self.assertEqual(manifest["version"], "1.5.0")
+        self.assertEqual(manifest["host_application"], {"min_version": "1.4.9", "max_version": "1.5.99"})
         self.assertIn(manifest["display"]["icon"]["type"], {"lucide", "emoji", "local"})
         self.assertIn("image.get_by_hash", manifest["capabilities"])
         self.assertIn(webui["pages"][0]["icon"], {"puzzle", "chart", "settings", "database", "list"})

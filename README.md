@@ -15,7 +15,9 @@
 
 MaiBot WebUI 插件扩展侧栏中的 **备忘任务管理** 页面可按状态和单次/每日类型筛选，搜索任务内容或 QQ 号，并新增、编辑、删除和刷新任务。管理页创建的任务可填写 QQ 号、群号、提醒时间和私聊/群聊渠道；每日任务发送后保留，并顺延到次日的相同时间。页面沿用 MaiBot 登录态，不会开放独立 HTTP 端口；单次列表最多展示 500 条匹配结果。
 
-当前插件版本 **1.4.1**，适配 [MaiBot v1.4.10](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.4.10)、WebUI **1.10.10**、[Plugin SDK v2.24.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.24.0)（兼容 SDK 2.23.x–2.24.x），需要 Python **3.12+**。清单兼容范围为 Host **1.4.9–1.4.99**、SDK **2.23.0–2.24.99**；实际验证版本为 Host 1.4.10 搭配 SDK 2.24.0 与 2.23.0。仍在使用 MaiBot 1.4.7–1.4.8 的用户可保留插件 v1.3.0，使用 MaiBot 1.3.x 的用户可保留 v1.2.0。
+当前插件版本 **1.5.0**，适配 [MaiBot v1.5.0](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.5.0)、WebUI **1.10.12** 和 [Plugin SDK v2.24.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.24.0)，需要 Python **3.12+**。
+
+插件清单兼容范围为 Host **1.4.9–1.5.99**、SDK **2.23.0–2.24.99**。MaiBot 1.5.0 本身要求 SDK **2.24.0 或更高版本**，请勿降级到 2.23.0；旧版 SDK 仅用于插件向后兼容验证。仍在使用 MaiBot 1.4.7–1.4.8 的用户可保留插件 v1.3.0，使用 MaiBot 1.3.x 的用户可保留 v1.2.0。
 
 通过当前发行版更新时保留插件配置和相同插件 ID 的数据目录。`plugin.config_version` 仍为 `1.0.0`，无需修改；原 `tasks.json` 格式、任务 ID 和附件目录继续使用。不要同时启用原个人备忘助手和本插件，以免相同聊天指令重复触发。
 
@@ -112,6 +114,8 @@ admin_ids = []                # 超级管理员 QQ 号（可用 /备忘开关 �
 
 - 任务记录存于插件数据目录 `tasks.json`；图片附件落盘于 `media/<任务id>/`。
 - 麦麦重启后自动读取，未到期的继续等待，已到期的补发提醒。
+- 如果任务的提醒时间损坏，调度器会跳过该任务并告警，其他会话照常提醒。可在管理页搜索该任务，编辑并重新指定时间，或直接删除。
+- 平台已确认送达时，即使后续入库或回调出错，也按送达成功处理。若回执保留了错误详情，插件会记录告警，不会因此重发。
 - 视频/文件不占插件存储，仅记录主程序文件引用（`file_ref`）。
 
 ## 工具（LLM 可调用）
@@ -132,7 +136,7 @@ admin_ids = []                # 超级管理员 QQ 号（可用 /备忘开关 �
 使用官方标签源码验证宿主协议：
 
 ```console
-python tools/check_compat.py --host-root /path/to/MaiBot-v1.4.10 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
+python tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
 ```
 
 浏览器回归见 `tests/test_webui_browser.cjs`。它使用宿主原始页面 SDK/CSP 和实际插件后端；需要 Node.js 的 Playwright 模块、Chromium/Edge，以及 `MAIBOT_HOST_ROOT`、`SDK_ROOT`、`TEST_PYTHON` 环境变量。可通过 `PLAYWRIGHT_MODULE` 和 `BROWSER_EXECUTABLE` 指定已有环境。

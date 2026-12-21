@@ -1,69 +1,56 @@
 # 验证记录
 
-日期：2026-12-11。插件版本：1.4.1，ID：`github.sora-maru.personal-assistant-webui`。
+日期：2026-12-21。插件版本：1.5.0，ID：`github.sora-maru.personal-assistant-webui`。
 
 ## 对照版本
 
-- MaiBot 正式版 [v1.4.10](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.4.10)，提交 `7be744c3a5fed7339e7db9933aca38a8262c4721`；配套 WebUI `1.10.10`，依赖 `maibot-plugin-sdk>=2.23.0`，Python `>=3.12`。
-- Plugin SDK [v2.24.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.24.0)，提交 `e16b9d80fc5a173a6c5a1d8f78ad6d60604da31f`；并同步回归验证 SDK [v2.23.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.23.0)（`f9984673d7e6061832e9306cf0e0daaf375f0f91`）。
-- 本地测试解释器 Python 3.13.5、Pydantic 2.14.3。SDK 从上述官方标签源码导入，未用占位类代替 SDK。
+- [MaiBot v1.5.0](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.5.0)：`63208b6c22e29d8a2918e9624ab1ee3222bbcee7`。宿主声明 Python ≥ 3.12、`maibot-dashboard==1.10.12`（WebUI）及 `maibot-plugin-sdk>=2.24.0`。
+- [MaiBot v1.4.10](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.4.10)：`7be744c3a5fed7339e7db9933aca38a8262c4721`，只读核验旧版宿主契约。
+- Plugin SDK [v2.24.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.24.0)：`e16b9d80fc5a173a6c5a1d8f78ad6d60604da31f`；[v2.23.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.23.0)：`f9984673d7e6061832e9306cf0e0daaf375f0f91`。
+- 本地环境：Python 3.13.5、Pydantic 2.14.3、Node.js 24.18.0。
 
-## 已通过
+## 本地结果
 
-- 原版 `PluginManifest` 模型及 `VersionComparator`：manifest 和 Host（`1.4.9–1.4.99`）/ SDK（`2.23.0–2.24.99`）范围均通过校验。原模型定义完整执行；仅去除会启动宿主集成的导入、日志实例和集成服务类。
-- 原版 `load_webui_extension`：schema 2、相对 HTML 路径（含 v1.4.10 新增的 `PureWindowsPath` 校验）、页面 `list` 图标和所有页面参数通过校验。
-- 真实 SDK（v2.24.0 与 v2.23.0 均实测）注册 14 个组件：6 个命令、1 个 Hook、2 个 Tool、5 个私有 API。全部页面 query/action 均对应真实且非公开的 API；参数与方法签名一致。默认配置和中文配置 Schema 可生成，既有 `plugin.config_version = "1.0.0"` 保留。
-- Manifest 声明的全部 9 项能力（含 v1.4.9+ 新增的 `image.get_by_hash`）在 v1.4.10 Host 注册表（共 106 项）中存在。
-- **37 项测试通过**（在 SDK v2.24.0 与 v2.23.0 下分别全量通过）：保留原 24 项任务管理、发送回执、生命周期和图片读取测试，新增 13 项收集窗口回归测试。
-- 新增测试覆盖键规范化、群聊窗口不吸收私聊文字/图片/文件、其他群号与消息流分别变化、其他平台与用户、同会话文字及图片合并落盘、同用户群聊/私聊并行完成、跨平台窗口并行、窗口记录四字段逐一不匹配、超时放行、卸载与配置停用、管理员指令停用、同会话窗口替换、媒体读取期间窗口被替换/停用/超时。群聊与私聊测试同时核对任务内容和结果公告的目标消息流。
-- 对基线提交 `4e6acc1` 的原版 `plugin.py` 和修复版执行相同私聊输入：旧版返回 `{'action': 'abort'}` 且群窗口文本变成 `['group note', 'private secret']`；修复版返回 `None` 且群窗口仍为 `['group note']`，确认复现并阻断审核指出的路径。
-- 全部 6 个 Python 源码文件编译成功；`git diff --check` 退出码为 0，无输出。
+三次 `tools/check_compat.py --run-tests` 均退出 0。脚本使用 Host 原版清单模型、版本比较器和 WebUI 加载器，从源码静态提取注册能力，使用指定 SDK 的真实配置模型、装饰器及代理。未修改兼容检查脚本。
 
-## 历史页面验证（v1.4.0）
+| Host 源码 | SDK 源码 | 清单和版本 | WebUI 绑定与组件 | 声明能力 / Host 注册总数 | 单元测试输出 |
+|---|---|---|---|---|---|
+| 1.5.0 | 2.24.0 | PASS | PASS，14 个组件 | PASS，9/107 | Ran 42 tests in 0.708s · OK |
+| 1.5.0 | 2.23.0 | PASS | PASS，14 个组件 | PASS，9/107 | Ran 42 tests in 0.724s · OK |
+| 1.4.10 | 2.24.0 | PASS | PASS，14 个组件 | PASS，9/106 | Ran 42 tests in 0.718s · OK |
 
-以下为 2026-12-10 的页面验证记录，本次 1.4.1 未修改页面，也未重跑浏览器或 JavaScript 语法检查：
+插件清单范围为 Host 1.4.9–1.5.99、SDK 2.23.0–2.24.99。第二组只验证插件使用旧 SDK 时与 Host 独立模型的兼容性，不表示 MaiBot 1.5.0 可以使用 SDK 2.23.0 启动。未逐一运行范围内的其他版本。
 
-- 浏览器使用 v1.4.10 原始页面 SDK、CSP、`sandbox="allow-scripts allow-forms"` 及 v1.4.10 的 flex viewport 容器与 `viewport` 尺寸通知。仅父页面的 Host API 转发由回环测试服务模拟，后端使用真实插件和 SDK 2.24.0，并执行原版 WebUI 参数校验。新增每日任务、编辑、类型筛选、取消删除、确认删除、HTML 文本转义和错误提示均通过。
-- 在 1440×1000 桌面和 390×480 手机视口验证滚动与弹窗按钮边界，短窗口中的编辑保存、取消按钮可达，空列表不会整页横向溢出。
+- 14 个组件包括 6 个命令、1 个 Hook、2 个 Tool 和 5 个私有 API。页面查询和操作均为私有绑定，调用签名及参数通过检查；配置版本仍为 `1.0.0`。
+- 新增 5 项回归。直接回执含 `sent=True` 和非空 `post_delivery_errors` 时，日志包含消息 ID 与错误详情；未注入上下文时也不抛错。连续轮询两次仅发送一次，每日任务标记成功并顺延。
+- MaiBot 1.5.0 的 `RuntimeCoreCapabilityMixin._build_send_result` 在详细回执中附带送达后错误。两版 SDK 代理仅保留 `sent` 和 `message_id`；以受控 RPC 输入错误列表时，插件仍判定已送达，但无法记录代理未透传的详情。
+- 从临时 `tasks.json` 加载非法时间和另一群的到期任务。覆盖非数字、非有限值、空值、列表、布尔值和溢出整数。异常任务仅告警一次、不误发、不误清理；正常群收到一次模拟提醒。管理接口按有效时间排序，异常时间返回 `null` 并置后，可重新编辑。另验证发送前复核、用户和管理员查询、工具查询与过期清理。
+- 既有任务增删改查、筛选、每日顺延、生命周期、跨会话收集隔离及附件读取测试均通过。
+
+静态检查：使用 Python 内置 `compile` 在内存中编译全部源码，使用 Node.js `vm.Script` 解析页面内嵌脚本；其余命令退出码均为 0。
+
+```text
+PASS Python compilation: 6 source files
+PASS webui/index.html inline scripts: 1
+PASS node --check tests/test_webui_browser.cjs
+```
+
+`git diff --check` 无输出。打包脚本固定时间戳为 `(2026, 12, 21, 0, 0, 0)`，未执行打包。
 
 ## 复现
 
+安装 `requirements-dev.txt` 后，在插件根目录执行。`--sdk-root` 使指定的 SDK 源码优先于已安装的版本。下列目录名可按实际源码位置替换；本次 `MaiBot-v1.5.0` 对应专属目录 `pa-host-1.5.0`。
+
 ```console
-python -m pip install -r requirements-dev.txt
-python tools/check_compat.py --host-root /path/to/MaiBot-v1.4.10 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
-python tools/check_compat.py --host-root /path/to/MaiBot-v1.4.10 --sdk-root /path/to/maibot-plugin-sdk-v2.23.0 --run-tests
+python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
+python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-plugin-sdk-v2.23.0 --run-tests
+python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.4.10 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
+node --check tests/test_webui_browser.cjs
+git diff --check
 ```
-
-本次实际运行（PowerShell，工作目录为插件隔离 worktree）：
-
-```powershell
-& 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\bilibili-venv\Scripts\python.exe' tools/check_compat.py --host-root 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\maibot-host-v1.4.10' --sdk-root 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\maibot-sdk-v2.24.0' --run-tests
-& 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\bilibili-venv\Scripts\python.exe' tools/check_compat.py --host-root 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\maibot-host-v1.4.10' --sdk-root 'C:\Users\Veeotech\Documents\ChatGPT\Maibot\work\maibot-sdk-v2.23.0' --run-tests
-& 'C:\Program Files\Git\cmd\git.exe' diff --check
-```
-
-两次兼容检查的实际输出摘要（退出码均为 0）：
-
-```text
-PASS upstream manifest model and version ranges: Host 1.4.10, SDK 2.24.0
-PASS upstream WebUI loader and SDK registration: 14 components, all page bindings private and callable
-PASS every declared capability exists in Host registry (9/106 checked)
-Ran 37 tests in 0.682s
-OK
-
-PASS upstream manifest model and version ranges: Host 1.4.10, SDK 2.23.0
-PASS upstream WebUI loader and SDK registration: 14 components, all page bindings private and callable
-PASS every declared capability exists in Host registry (9/106 checked)
-Ran 37 tests in 0.565s
-OK
-```
-
-编译检查使用上述 Python，遍历插件工作树全部 `*.py`，逐一调用 `compileall.compile_file(..., quiet=1, force=True)` 并断言成功，实际输出 `PASS Python compilation: 6 source files`。
-
-浏览器测试为 `tests/test_webui_browser.cjs`，依赖和环境变量见 README。`tools/package_plugin.py` 的固定时间戳已更新为 `(2026, 12, 11, 0, 0, 0)`；按本次交付要求未执行打包、推送或 GitHub Release 操作。
 
 ## 验证边界
 
-没有启动完整 MaiBot 服务，没有连接真实 QQ、第三方适配器或 LLM。测试中的 RPC 回执、消息目标、`image.get_by_hash` 响应和模型结果由本地测试环境提供；SDK、Host 的独立清单/WebUI 模型和浏览器页面通信脚本为原版代码。上述检查不代替用户实例的真实消息投递验收，也不表示 GitHub Release 或官方市场版本已经更新。
+未启动完整 MaiBot、未连接真实 QQ、第三方适配器或 LLM。会话查询、发送回执、附件查询和模型结果由本地 RPC 模拟。WebUI 1.10.12 版本来自宿主依赖及前端清单，本次只做页面绑定、后端 API 与脚本语法检查，未运行浏览器交互测试。
 
-实例升级后，请检查插件正常加载及页面可打开，创建一条近期单次任务、一条带图提醒和一条每日任务，确认私聊/群聊实际到达、图片附件正常发送、平台配置正确；重启后确认任务继续保留。旧实例（1.4.7–1.4.8）继续使用 v1.3.0，更新时保留配置、`tasks.json` 与附件数据目录。
+实例升级后仍需实际验收页面加载、私聊和群聊送达、带图提醒、每日重复及重启恢复。未推送、未生成 ZIP、未操作 GitHub Release。
