@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from maibot_sdk.context import PluginContext, PluginPaths
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("memo_runtime_test_plugin", ROOT / "plugin.py")
+spec = importlib.util.spec_from_file_location("memo_runtime_test_plugin", ROOT / "plugin.py", submodule_search_locations=[str(ROOT)])
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
@@ -81,6 +81,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.web_create_task(self.payload())
         task = self.plugin._tasks[0]
         task.update(remind_at=time.time() - 60, **changes)
+        if "repeat_daily" in changes and "repeat_rule" not in changes:
+            task["repeat_rule"] = "daily" if changes["repeat_daily"] else "once"
         return task
 
     def capture_message(self, *, platform="qq", stream="group-a", group="20001", user="10001", text="", media=None):
@@ -450,8 +452,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs(self.plugin.ctx.logger, level="WARNING") as logs:
                     await self.plugin._tick()
                     await self.plugin._tick()
-                self.assertEqual(len(logs.output), 1)
-                self.assertIn("broken", logs.output[0])
+                reminder_logs = [line for line in logs.output if "broken" in line]
+                self.assertEqual(len(reminder_logs), 1)
                 groups = [args["group_id"] for name, args in self.calls if name == "chat.get_stream_by_group_id"]
                 self.assertEqual(groups, ["20001"])
                 self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.custom", "send.text"])
@@ -581,6 +583,162 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(media), 1)
         self.assertEqual(base64.b64decode(media[0]["data"]), png_bytes)
+
+
+
+    async def test_atomic_save_preserves_old_file_on_replace_failure(self):
+        await self.plugin.web_create_task(self.payload())
+        path = self.root / "tasks.json"
+        original = path.read_bytes()
+        self.plugin._tasks[0]["task_text"] = "新内容"
+        storage = sys.modules[module.__name__ + ".personal_assistant_core.storage"]
+        with patch.object(storage.os, "replace", side_effect=OSError("controlled write failure")):
+            await self.plugin._save_tasks()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob("tasks.json.tmp.*")), [])
+        await self.plugin._save_tasks()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["tasks"][0]["task_text"], "新内容")
+
+    async def test_corrupt_json_and_structure_are_backed_up(self):
+        for content in ('{"tasks":', '{"tasks": {}}', 'null', '{"tasks": [1]}', '{}'):
+            with self.subTest(content=content):
+                path = self.root / "tasks.json"
+                path.write_text(content, encoding="utf-8")
+                before = set(self.root.glob("tasks.json.corrupt.*"))
+                await self.plugin._load_tasks()
+                backups = set(self.root.glob("tasks.json.corrupt.*")) - before
+                self.assertEqual(len(backups), 1)
+                backup = backups.pop()
+                self.assertEqual(backup.parent, self.root)
+                self.assertEqual(backup.read_text(encoding="utf-8"), content)
+                self.assertEqual(self.plugin._tasks, [])
+                await self.plugin._save_tasks()
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["tasks"], [])
+
+    async def test_failed_corrupt_backup_aborts_load_without_losing_original(self):
+        path = self.root / "tasks.json"
+        path.write_text("broken", encoding="utf-8")
+        storage = sys.modules[module.__name__ + ".personal_assistant_core.storage"]
+        with patch.object(storage.os, "replace", side_effect=PermissionError("read-only")):
+            with self.assertRaises(PermissionError):
+                await self.plugin._load_tasks()
+        self.assertEqual(path.read_text(encoding="utf-8"), "broken")
+
+    async def test_invalid_weekly_rule_is_retained_without_sending_or_cleanup(self):
+        self.plugin._tasks = [{"id": "invalid-weekly", "status": "pending", "repeat_rule": "weekly",
+                               "repeat_weekdays": [], "remind_at": 1}]
+        await self.plugin._tick()
+        self.assertEqual(await self.plugin._cleanup_expired_tasks(), 0)
+        self.plugin._tasks[0]["status"] = "done"
+        self.assertEqual((await self.plugin.web_cleanup_tasks())["removed"], 0)
+        self.assertFalse(any(cap.startswith("send.") for cap, _ in self.calls))
+
+    async def test_paused_survives_reload_tick_and_cleanup(self):
+        task = await self.due_task(repeat_rule="weekdays", repeat_daily=False)
+        task["status"] = "paused"
+        await self.plugin._save_tasks()
+        await self.plugin._load_tasks()
+        await self.plugin._tick()
+        self.assertFalse(any(cap.startswith("send.") for cap, _ in self.calls))
+        self.assertEqual(await self.plugin._cleanup_expired_tasks(), 0)
+        self.assertEqual(self.plugin._tasks[0]["status"], "paused")
+
+    async def test_recurring_completion_and_failure_keep_media_and_skip_missed_dates(self):
+        for rule, days in (("daily", []), ("weekdays", []), ("weekly", [0, 2, 4])):
+            for state in ("done", "failed"):
+                with self.subTest(rule=rule, state=state):
+                    self.plugin._tasks = []
+                    task = await self.due_task(repeat_rule=rule, repeat_weekdays=days)
+                    task["remind_at"] = (datetime.now() - timedelta(days=60)).replace(hour=9, minute=12, second=34).timestamp()
+                    task["media"] = [{"kind": "file", "file_ref": "kept"}]
+                    await self.plugin._mark_task(task["id"], state)
+                    target = datetime.fromtimestamp(task["remind_at"])
+                    self.assertGreater(task["remind_at"], time.time())
+                    self.assertEqual((target.hour, target.minute, target.second), (9, 12, 34))
+                    self.assertTrue(rule == "daily" or target.weekday() in (days or range(5)))
+                    self.assertEqual(task["last_status"], state)
+                    self.assertEqual(task["media"][0]["file_ref"], "kept")
+                    self.assertEqual(task["status"], "pending")
+
+    async def test_platform_admin_entries_do_not_authorize_other_platform(self):
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "admin": {"admin_ids": ["qq:10001", "qq_official:OpenID_1", "20002"]}})
+        for platform, user, expected in (("qq", "10001", True), ("qq_official", "10001", False),
+                                         ("qq_official", "OpenID_1", True), ("qq_official", "openid_1", False),
+                                         ("other", "20002", True), ("qq", "99999", False)):
+            with self.subTest(platform=platform, user=user):
+                message = self.capture_message(platform=platform, user=user)
+                self.assertEqual(await self.plugin._is_command_authorized(message), expected)
+        denied = self.capture_message(platform="qq_official", user="10001")
+        for command in (self.plugin.cmd_switch, self.plugin.cmd_admin_all, self.plugin.cmd_admin_clean):
+            result = await command(message=denied, stream_id="test")
+            self.assertFalse(result[0])
+
+    async def test_chat_planner_recurring_fields_and_chinese_fallback(self):
+        now = datetime.now()
+        for text, response, expected, days in (
+            ("每逢周三五提醒喝水", {"task_text": "喝水", "remind_at": "一小时后"}, "weekly", [2, 4]),
+            ("工作日喝水", {"task_text": "喝水", "remind_at": "一小时后", "repeat_rule": "daily"}, "weekdays", []),
+            ("喝水", {"task_text": "喝水", "remind_at": "一小时后", "repeat_rule": "weekly", "repeat_weekdays": [4, 0, 4]}, "weekly", [0, 4]),
+        ):
+            self.plugin._llm_generate = AsyncMock(return_value={"success": True, "response": json.dumps(response)})
+            extracted = await self.plugin._extract_reminder_from_text(text, now)
+            self.assertEqual(extracted.repeat_rule, expected)
+            self.assertEqual(extracted.repeat_weekdays, days)
+            self.assertIn("repeat_weekdays", self.plugin._llm_generate.call_args.args[0])
+            self.plugin._tasks = []
+            self.plugin._announce_result = AsyncMock()
+            await self.plugin.cmd_create(matched_groups={"text": text}, message=self.capture_message(text=text), stream_id="test")
+            self.assertEqual(self.plugin._tasks[0]["repeat_rule"], expected)
+            self.assertEqual(self.plugin._tasks[0]["repeat_weekdays"], days)
+
+    async def test_capture_keeps_planner_rule_and_supplement_can_refine_rule(self):
+        key = await self.begin_capture(initial_text="喝水", repeat_rule="weekly", repeat_weekdays=[1, 3])
+        self.plugin._append_capture_text(key, "每个工作日提醒")
+        await self.finish_capture(key)
+        self.assertEqual(self.plugin._tasks[0]["repeat_rule"], "weekdays")
+        self.assertEqual(self.plugin._tasks[0]["repeat_weekdays"], [])
+
+    async def test_media_cleanup_never_deletes_outside_task_directory(self):
+        outside = self.root / "keep.txt"
+        outside.write_text("keep", encoding="utf-8")
+        task = {"id": "safe", "media": [{"kind": "image", "path": str(outside)}]}
+        self.plugin._delete_task_media(task)
+        self.assertTrue(outside.exists())
+        with self.assertRaises(ValueError):
+            self.plugin._delete_task_media({"id": "../../elsewhere", "media": []})
+
+    async def test_readonly_config_failure_is_reported_and_only_memory_changes(self):
+        self.plugin._plugin_dir = str(self.root)
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "admin": {"admin_ids": ["qq:10001"]}})
+        with patch("builtins.open", side_effect=PermissionError("read-only directory")):
+            result = await self.plugin.cmd_switch(state="off", message=self.capture_message(), stream_id="test")
+        self.assertTrue(result[0])
+        self.assertFalse(self.plugin.config.plugin.enabled)
+        self.assertFalse((self.root / "config.toml").exists())
+        self.assertIn("仅本次生效", result[1])
+
+    async def test_safe_cleanup_deletes_finished_attachment_but_preserves_recurring(self):
+        for task_id, rule in (("finished", "once"), ("recurring", "weekly")):
+            media = await self.plugin._save_media_for_task(task_id, [{"kind": "image", "data": base64.b64encode(b"image").decode()}])
+            self.plugin._tasks.append({"id": task_id, "status": "done", "repeat_rule": rule,
+                                       "repeat_weekdays": [0], "remind_at": 1, "media": media})
+        self.assertEqual((await self.plugin.web_cleanup_tasks())["removed"], 1)
+        self.assertFalse(self.plugin._media_dir("finished").exists())
+        self.assertTrue(self.plugin._media_dir("recurring").exists())
+
+    async def test_paused_tasks_count_towards_create_limit(self):
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "reminder": {"max_tasks_per_user": 1}})
+        await self.plugin.web_create_task(self.payload())
+        await self.plugin.web_toggle_pause(self.plugin._tasks[0]["id"])
+        with self.assertRaises(ValueError):
+            await self.plugin.web_create_task(self.payload())
+
+    async def test_config_switch_persists_only_plugin_directory(self):
+        self.plugin._plugin_dir = str(self.root / "installation")
+        Path(self.plugin._plugin_dir).mkdir()
+        self.assertTrue(await self.plugin._persist_config_field("plugin", "enabled", False))
+        self.assertIn("enabled = false", (Path(self.plugin._plugin_dir) / "config.toml").read_text(encoding="utf-8"))
+        self.assertFalse((self.root / "config.toml").exists())
 
 
 if __name__ == "__main__":

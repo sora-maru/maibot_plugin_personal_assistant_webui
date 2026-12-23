@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(name, path, submodule_search_locations=[str(ROOT)] if Path(path).name == "plugin.py" else None)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -68,7 +68,8 @@ def main():
     components = {item["name"]: item for item in plugin.get_components()}
     examples = {"list": {"query": "", "status": "pending", "repeat": "daily"},
                 "create": {"payload": "{}"}, "update": {"task_id": "example", "payload": "{}"},
-                "delete": {"task_id": "example"}, "cancel": {"task_id": "example"}}
+                "delete": {"task_id": "example"}, "cancel": {"task_id": "example"},
+                "toggle_pause": {"task_id": "example"}, "cleanup": {"scope": "finished"}}
     for page in extension.pages:
         for name, binding in {**page.queries, **page.actions}.items():
             component = components[binding.api]

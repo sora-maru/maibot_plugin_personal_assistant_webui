@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import zipfile
 from pathlib import Path
@@ -11,7 +12,8 @@ PREFIX = "maibot_plugin_personal_assistant_webui"
 
 
 def git(*args):
-    return subprocess.check_output(["git", "-C", str(ROOT), *args])
+    executable = "C:/Program Files/Git/cmd/git.exe" if os.name == "nt" else "git"
+    return subprocess.check_output([executable, "-C", str(ROOT), *args])
 
 
 def main():
@@ -25,6 +27,8 @@ def main():
             raise ValueError(f"Unsafe tracked path: {name}")
         if name == "config.toml" or relative.suffix == ".pyc" or {".git", "__pycache__"} & set(relative.parts):
             raise ValueError(f"Runtime file must not be tracked: {name}")
+        if ".github" in relative.parts:
+            continue
         files[name] = git("show", f"HEAD:{name}")
     manifest = json.loads(files["_manifest.json"])
     declaration = json.loads(files["webui.json"])
@@ -37,7 +41,7 @@ def main():
     # Fixed timestamps make an unchanged commit reproducibly packageable.
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
         for name, content in sorted(files.items()):
-            info = zipfile.ZipInfo(f"{PREFIX}/{name}", date_time=(2026, 12, 21, 0, 0, 0))
+            info = zipfile.ZipInfo(f"{PREFIX}/{name}", date_time=(2026, 12, 23, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             output.writestr(info, content)

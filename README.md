@@ -1,142 +1,75 @@
-# 个人备忘助手 WebUI（Personal Assistant WebUI）
+# 个人备忘助手 WebUI
 
-让麦麦帮你记住提醒：艾特 bot 或发 `/备忘` 指令创建定时备忘任务，到期后麦麦用 LLM 生成**真人化提醒**，按你的偏好私聊或群聊 `@` 发送，支持携带图片/文件附件。任务持久化，重启后自动恢复。MaiBot WebUI 可新增、编辑、删除、筛选任务，并设置每日重复，无需另开管理端口。
+当前版本 **1.6.0**。基于 [LDrumDusk/maibot_personal_assistant](https://github.com/LDrumDusk/maibot_personal_assistant) 修改，保留原作者 MIT 许可与署名。
 
-本插件基于 [LDrumDusk/maibot_personal_assistant](https://github.com/LDrumDusk/maibot_personal_assistant) 修改，保留原插件 MIT 许可证及署名。
+通过艾特麦麦或 `/备忘 一小时后提醒我喝水` 创建定时提醒，到期由回复模型结合人设生成自然提醒，支持图片和文件附件。WebUI 沿用 MaiBot 登录态，不开放独立端口。
 
-## 快速开始
+## 安装与兼容
 
-1. 安装插件（插件 ID：`github.sora-maru.personal-assistant-webui`）。
-2. （可选）在插件配置 `[admin] admin_ids` 填入你的 QQ，获得全局开关权限。
-3. 在群里或私聊艾特 bot：`@麦麦 一小时后提醒我喝水`
-   —— 或用指令：`/备忘 一小时后提醒我喝水`
+- 插件 ID：`github.sora-maru.personal-assistant-webui`；Python **3.12+**。
+- 推荐 MaiBot **v1.5.0** / WebUI **1.10.12** / Plugin SDK **v2.24.0**。
+- 清单范围：Host **1.4.9–1.5.99**、SDK **2.23.0–2.24.99**。MaiBot 1.5.0 本身要求 SDK ≥2.24.0，旧 SDK 组合仅验证插件契约，不能据此降级宿主依赖。
+- 更新时保留原配置和数据目录；`plugin.config_version = "1.0.0"` 不变。旧 `repeat_daily` 任务自动兼容，无需手动迁移。不要同时启用原版插件。
 
-麦麦会回复确认，到点提醒你。
+## 周期与任务管理
 
-MaiBot WebUI 插件扩展侧栏中的 **备忘任务管理** 页面可按状态和单次/每日类型筛选，搜索任务内容或 QQ 号，并新增、编辑、删除和刷新任务。管理页创建的任务可填写 QQ 号、群号、提醒时间和私聊/群聊渠道；每日任务发送后保留，并顺延到次日的相同时间。页面沿用 MaiBot 登录态，不会开放独立 HTTP 端口；单次列表最多展示 500 条匹配结果。
+支持 **单次、每日、工作日（周一至周五）、每周指定日期**。聊天可说“每天”“每个工作日”“每周一”“每逢周三五”“每星期日”，规划模型也可返回周期字段。收集窗口仍按平台、消息流、群组和用户四元组隔离；不同会话的补充文字和附件不会串入。
 
-当前插件版本 **1.5.0**，适配 [MaiBot v1.5.0](https://github.com/Mai-with-u/MaiBot/releases/tag/v1.5.0)、WebUI **1.10.12** 和 [Plugin SDK v2.24.0](https://github.com/Mai-with-u/maibot-plugin-sdk/releases/tag/v2.24.0)，需要 Python **3.12+**。
+WebUI 可新增、编辑、删除、搜索，按状态或重复类型筛选。每周表单勾选周一至周日，列表显示易读周期标签。
 
-插件清单兼容范围为 Host **1.4.9–1.5.99**、SDK **2.23.0–2.24.99**。MaiBot 1.5.0 本身要求 SDK **2.24.0 或更高版本**，请勿降级到 2.23.0；旧版 SDK 仅用于插件向后兼容验证。仍在使用 MaiBot 1.4.7–1.4.8 的用户可保留插件 v1.3.0，使用 MaiBot 1.3.x 的用户可保留 v1.2.0。
+- 首次时间及编辑时间都受 `reminder.max_delay_hours` 限制；待提醒、发送中、暂停中的任务均计入创建数量上限。
+- 周期任务成功或失败后保留附件，以服务器本地时区的原时分秒顺延到下一个未来日期；停机错过的多期不会逐期补发。单次任务处理后删除记录和附件。
+- 周期任务可暂停/恢复；暂停时不发送。恢复过期任务时直接顺延，不立即补发旧提醒。无效时间须先编辑修复。
+- 待提醒和已暂停任务可编辑；发送中、已终结任务不可编辑。发送中不可删除。
+- “清理已终结”先显示页面内确认弹窗，仅删除已完成/失败/已取消的单次任务及附件，绝不删除待提醒、发送中、已暂停或周期任务。私有 API 的 `expired` 范围还要求时间已到。
+- 浏览器按本地时区输入；周期按服务器时区计算。两端均为 Asia/Shanghai 时保持北京时间。
 
-通过当前发行版更新时保留插件配置和相同插件 ID 的数据目录。`plugin.config_version` 仍为 `1.0.0`，无需修改；原 `tasks.json` 格式、任务 ID 和附件目录继续使用。不要同时启用原个人备忘助手和本插件，以免相同聊天指令重复触发。
+## 指令与权限
 
-### WebUI 任务与每日重复
-
-- 普通 QQ 的平台标识填 `qq`；其他连接器请使用其实际平台标识和对应用户/群组 ID。已有任务缺少平台字段时按 `qq` 读取。
-- 表单中的提醒时间按浏览器本地时区填写；每日重复以运行 MaiBot 的服务器时区为准。服务器与浏览器均设为 `Asia/Shanghai` 时，每天保持相同北京时间。
-- 每日任务首次提醒仍受“时间上限”和“每人任务上限”约束。每次成功或失败后都保留，并顺延至下次相同时间；不会在失败后立即重发。上次发送失败会在列表中显示。
-- 服务器停机期间不会补发多天的每一次提醒：恢复后处理一次已到期任务，再安排下一个未来日期。单次任务在处理结束后清理。
-- 任务进入“发送中”后不可编辑或删除。编辑保留原附件；删除需在页面内确认，并清理该任务附件。
-
-## 使用方式
-
-| 触发 | 说明 |
+| 指令 | 权限 / 行为 |
 |---|---|
-| 艾特 bot + 一句话 | 回复模型判断是否为备忘任务；确认后规划模型提取时间与内容 |
-| 私聊 bot + 一句话 | 同上（私聊直接和 bot 对话即触发识别） |
-| `/备忘 <要求>` | 直接创建任务（如 `/备忘 明天下午3点提醒我开会`） |
-| 分几条消息 | 艾特 bot 后 60 秒内（可配置）在同一平台、同一消息流、同一群聊或私聊中继续补充描述/图片，会被并入任务；不同会话独立收集 |
-| 引用消息 + 艾特 bot | 被引用消息内容会作为上下文一并考虑 |
+| `/备忘 <要求>` | 所有人，直接分析并创建 |
+| 艾特 bot / 私聊一句话 | 回复模型识别意图，再由规划模型分析；群聊支持默认 60 秒收集窗口 |
+| `/备忘查`、`/备忘删 <id>` | 查询、取消自己的待办 |
+| `/备忘开关 on|off` | 管理员，全局启停 |
+| `/备忘管理` | 管理员，查看所有待办 |
+| `/备忘清理 [expired|all]` | 管理员，清理过期或全部；这是明确的管理指令，不等于 WebUI 的安全批量清理 |
 
-> **独占处理**：识别为备忘任务后，插件会**接管该消息**（阻止 bot 主流程/planner 再处理），避免「双管齐下」——用户设置备忘时 bot 自己的 planner 不会同时插手。像「我目前有什么备忘」这类**非创建任务**的提问会正常放行，由 planner 回答（可通过插件的 `reminder_list_mine` 工具看到真实备忘）。
+`[admin] admin_ids` 多平台建议填 **平台:用户ID**，如 `["qq:10001", "qq_official:openid_1"]`，按平台和用户精确匹配；纯 QQ 号 `"10001"` 仍兼容按用户 ID 匹配。空列表无人有管理权限。其他连接器需填真实平台及用户/群组 ID。
 
-## 提醒渠道
+`/备忘开关` 尝试写插件安装目录下的 **config.toml**，不写 Host 配置。若安装目录只读，日志和回复会提示写入失败，仅当前进程内生效；重启后恢复磁盘配置。运行任务数据始终使用 Host 分配的插件 `data_dir`，不要求安装目录可写。要持久化开关，请使插件 config.toml 可写或通过宿主配置管理修改。
 
-| 偏好 | 行为 |
+## 配置与附件
+
+所有配置的分区、名称、说明和提示均为简体中文，内部键与默认值保持原样：
+
+| 配置 | 默认 / 含义 |
 |---|---|
-| `auto`（默认） | **群聊任务默认群聊 @**（任务发在哪个群就在哪个群提醒）；**私聊任务默认私聊**。稳定一致，不依赖私聊会话是否恰好存在 |
-| `private` | 尝试私聊；无私聊会话则返回提示，并转群聊 @ 提醒 |
-| `group` | 群聊 @ 提醒 |
+| `plugin.enabled` / `config_version` | `true` / `1.0.0` |
+| `reminder.default_channel` | `auto`：原群群聊 @、原私聊私聊；`private` 不可用时回退原群 |
+| `reminder.max_delay_hours` / `max_tasks_per_user` | 24 小时 / 每人 20 条 |
+| `reminder.capture_window_sec` / `poll_interval_sec` | 60 / 1 秒 |
+| `reminder.cleanup_interval_sec` | 7200 秒，0 关闭；仅清理已过期终结单次任务 |
+| `reminder.reject_message` / `ack_template` | 自定义拒绝和确认文案，支持原占位符 |
+| `prompts.intent_parse_prompt` / `reminder_style` | 意图识别与提醒风格提示词 |
+| `storage.max_media_mb` | 20MB，0 不限；超限附件跳过 |
+| `admin.admin_ids` | 空列表，支持平台前缀 |
 
-> 用户可在任务里说「私聊提醒我」「在群里提醒我」，插件会按规则识别渠道偏好（不额外消耗 LLM）。
+图片落在 `data_dir/media/<任务id>/`；文件/视频仅保存宿主引用，发送仍受原平台及会话权限约束。平台已确认送达时，后续入库/回调错误只告警，不重发。
 
-## 配置（config.toml）
+`tasks.json` 使用同目录临时文件、flush/fsync 与原子替换。JSON 或整体结构损坏时先保存为同目录 `tasks.json.corrupt.<时间戳>`，再初始化空任务。单条无效时间不丢弃，调度跳过并告警，管理页可修复（默认预填未来一小时）。建议另做数据目录备份。
 
-```toml
-[plugin]
-enabled = true          # 插件总开关（超级管理员可用 /备忘开关 修改）
-config_version = "1.0.0"
+## 开发验证
 
-[reminder]
-default_channel = "auto"      # auto/private/group
-max_delay_hours = 24.0        # 时间上限（小时），超过拒绝
-reject_message = "这个时间有点远啦，我最多帮你记住{limit}小时以内的事～你换个近一点的时间？"
-capture_window_sec = 60.0     # 艾特后收集补充描述的时间窗口（秒）
-poll_interval_sec = 1.0       # 调度轮询间隔（秒）
-cleanup_interval_sec = 7200.0 # 定时清理过期任务的间隔（秒），0=关闭自动清理
-max_tasks_per_user = 20       # 单个用户最多待办任务数
-ack_template = "好，我知道了～到点（{time}）提醒你。   # 创建成功确认文案；默认不含 {task}，不复述任务（需复述可自行加 {task}）"
+内部模块位于 `personal_assistant_core/`，经插件包相对导入，不污染同进程通用顶层模块名；保留 `plugin.py` 关键辅助符号和旧 `memo_web_cancel`。仍仅声明原有 **9 项 capabilities**，新增管理 API 均为私有。
 
-[prompts]
-intent_parse_prompt = "..."   # 艾特 bot 时判断是否备忘任务的提示词（回复模型）
-reminder_style = "..."         # 提醒风格提示词（叠加在人设三件套之上，留空则仅依据人设）
-
-[storage]
-max_media_mb = 20.0          # 单个图片/文件附件大小上限（MB），0=不限制
-
-[admin]
-admin_ids = []                # 超级管理员 QQ 号（可用 /备忘开关 全局开关插件）
-```
-
-- `max_delay_hours`：最远可提醒多久，默认 24 小时；超过返回 `reject_message`。
-- `capture_window_sec`：艾特 bot 后等待用户补充描述的时间，默认 60 秒。
-- `cleanup_interval_sec`：定时清理已到期任务（含已提醒/失败/拒绝）的间隔，默认 7200 秒（2 小时）；`0` 表示不自动清理。
-- `max_media_mb`：单个附件大小上限，默认 20MB；超过的图片/文件不会作为任务附件（0 表示不限制）。
-- 提示词均可自定义（`[prompts]`），满足不同人设/风格。
-
-## 指令
-
-| 指令 | 权限 | 说明 |
-|---|---|---|
-| `/备忘 <要求>` | 所有人 | 创建备忘任务 |
-| `/备忘查` | 所有人 | 查看自己的待办任务 |
-| `/备忘删 <id>` | 所有人 | 取消自己的任务（id 见 `/备忘查`） |
-| `/备忘开关 on\|off` | 超级管理员 | 全局开关插件 |
-| `/备忘管理` | 超级管理员 | 查看所有用户的待办任务（仅用户ID、创建时间、截止时间） |
-| `/备忘清理 [expired\|all]` | 超级管理员 | 清理已过期（默认）或全部任务；`/备忘清理全部` 等同 `all` |
-
-## 附件
-
-- 发布任务时带上图片 → 图片**落盘**到插件数据目录 `media/<任务id>/`，到期提醒时麦麦把图片一起发给你。
-- 发布任务时带上视频/文件 → 记录主程序文件引用（`file_ref`），到期时作为文件发送；不占插件存储。
-- 单个附件超过 `[storage] max_media_mb`（默认 20MB）会被跳过，不会作为任务附件。
-- 单次任务处理结束后清理附件和记录；每日任务保留附件，直到主动删除。文件引用须仍可在目标会话使用，不能通过修改群组绕过宿主的文件归属限制。
-
-## 真人化提醒
-
-- **识别是否任务**：回复模型（`replyer`）判断艾特消息是否为备忘任务。
-- **分析任务**：确认是任务后，规划模型（`planner`）提取提醒时间与任务内容。
-- **生成提醒**：到期用回复模型（`replyer`）结合人设三件套（人格设定/行为风格/表达风格）、任务内容、上下文生成口语化提醒，不是机械复制粘贴。
-- **输出语句分割**：插件生成的确认/提醒文本会按主程序「输出语句分割」规则断句（`response_splitter` 配置），过长回复拆成多条发送，与麦麦正常回复风格一致（不注入错别字，保证提醒准确）。
-
-## 持久化与恢复
-
-- 任务记录存于插件数据目录 `tasks.json`；图片附件落盘于 `media/<任务id>/`。
-- 麦麦重启后自动读取，未到期的继续等待，已到期的补发提醒。
-- 如果任务的提醒时间损坏，调度器会跳过该任务并告警，其他会话照常提醒。可在管理页搜索该任务，编辑并重新指定时间，或直接删除。
-- 平台已确认送达时，即使后续入库或回调出错，也按送达成功处理。若回执保留了错误详情，插件会记录告警，不会因此重发。
-- 视频/文件不占插件存储，仅记录主程序文件引用（`file_ref`）。
-
-## 工具（LLM 可调用）
-
-- `reminder_list_mine`：查看当前用户待办备忘。
-- `reminder_cancel`：取消当前用户的一条备忘。
-
-## 开发者
-
-- 基于 [LDrumDusk/maibot_personal_assistant](https://github.com/LDrumDusk/maibot_personal_assistant) 修改，保留 MIT 许可及原作者署名。
-- 管理 API 只返回任务所需字段，不暴露附件内容或持久化文件路径。
-- 依赖：标准库 + `tomlkit`（写入 config.toml）
-- 许可证：MIT
-- 本地验证记录见 [VALIDATION.md](VALIDATION.md)。
-
-在开发环境安装 `requirements-dev.txt` 后，可运行 `python -m unittest discover -s tests -v`。测试使用真实 SDK 的配置模型、装饰器和能力代理，仅模拟 Host RPC 结果，不连接 QQ 或 LLM。
-
-使用官方标签源码验证宿主协议：
+安装 `requirements-dev.txt` 后：
 
 ```console
-python tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-plugin-sdk-v2.24.0 --run-tests
+python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-sdk-v2.24.0 --run-tests
+node --check tests/test_webui_browser.cjs
 ```
 
-浏览器回归见 `tests/test_webui_browser.cjs`。它使用宿主原始页面 SDK/CSP 和实际插件后端；需要 Node.js 的 Playwright 模块、Chromium/Edge，以及 `MAIBOT_HOST_ROOT`、`SDK_ROOT`、`TEST_PYTHON` 环境变量。可通过 `PLAYWRIGHT_MODULE` 和 `BROWSER_EXECUTABLE` 指定已有环境。
+浏览器测试使用真实 Host CSP/页面 SDK、`sandbox="allow-scripts allow-forms"` 和插件 Python 后端；设置 `MAIBOT_HOST_ROOT`、`SDK_ROOT`、`TEST_PYTHON`，可选 `PLAYWRIGHT_MODULE`、`BROWSER_EXECUTABLE` 后执行 `node tests/test_webui_browser.cjs`。受控 RPC 不连接真实 QQ 或 LLM。
+
+GitHub Actions 在 main 推送、PR、手动及每周执行兼容和语法检查，默认检出官方 v1.5.0/v2.24.0，手动可指定 tag。安装 ZIP 排除 `.github/`。详细实测与边界见 [VALIDATION.md](VALIDATION.md)。本次只本地提交，未推送、未打包、未创建 Release。

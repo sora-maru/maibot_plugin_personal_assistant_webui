@@ -10,7 +10,7 @@ const hostRoot = path.resolve(process.env.MAIBOT_HOST_ROOT);
 const sdkRoot = path.resolve(process.env.SDK_ROOT);
 
 async function main() {
-  const backend = spawn(process.env.TEST_PYTHON || 'python', ['-u', path.join(__dirname, 'serve_webui.py'),
+  const backend = spawn(process.env.TEST_PYTHON || 'python', ['-B', '-u', path.join(__dirname, 'serve_webui.py'),
     '--host-root', hostRoot, '--sdk-root', sdkRoot], {stdio:['ignore', 'pipe', 'pipe']});
   let browser;
   try {
@@ -68,7 +68,7 @@ async function main() {
     await page.locator('#add').click();
     await page.locator('#task-text').fill('每日喝水 <script>danger</script>');
     await page.locator('#user-id').fill('10001');
-    await page.locator('#repeat-daily').check();
+    await page.locator('#repeat-rule').selectOption('daily');
     await page.locator('#save').click();
     await page.locator('#editor').waitFor({state:'hidden'});
     await page.locator('#rows tr').filter({hasText:'每日喝水'}).waitFor();
@@ -104,9 +104,73 @@ async function main() {
     await page.locator('#rows .empty').waitFor();
     const emptyWidth = await page.locator('.table-wrap').evaluate(element=>({scroll:element.scrollWidth,client:element.clientWidth}));
     assert(emptyWidth.scroll <= emptyWidth.client + 1, 'Empty state must remain visible without horizontal scrolling');
+    await host.evaluate(async()=>{await fetch('/fixtures',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});});
+    for(const viewport of [{width:1440,height:1000},{width:390,height:480}]){
+      await host.setViewportSize(viewport);
+      await page.locator('#repeat').selectOption('all');
+      await page.locator('#status').selectOption('pending');
+      await page.locator('#refresh').click();
+      await page.locator('[data-edit="invalid-time"]').click();
+      const defaultTime=await page.locator('#remind-at').inputValue();
+      const seconds=(new Date(defaultTime).getTime()-Date.now())/1000;
+      assert(seconds>3500&&seconds<=3600,'Invalid time must default to one hour ahead');
+      await page.locator('#cancel-form').click();
+      await page.locator('[data-edit="invalid-time"]').click();
+      await page.locator('#save').click();
+      await page.locator('#editor').waitFor({state:'hidden'});
+      assert(!(await page.locator('#rows tr').filter({hasText:'时间损坏待修复'}).textContent()).includes('1970'));
+      for(const rule of ['weekly','daily']){
+        await page.locator('#add').click();
+        await page.locator('#task-text').fill(rule+' 新周期任务');
+        await page.locator('#user-id').fill('10001');
+        await page.locator('#repeat-rule').selectOption(rule);
+        if(rule==='weekly'){
+          await page.locator('#repeat-weekdays input[value="0"]').check();
+          await page.locator('#repeat-weekdays input[value="4"]').check();
+        }
+        const footer=await page.locator('#save').boundingBox();
+        assert(footer.y>=0&&footer.y+footer.height<=viewport.height,'Save button remains reachable');
+        await page.locator('#save').click();
+        await page.locator('#editor').waitFor({state:'hidden'});
+        const row=page.locator('#rows tr').filter({hasText:rule+' 新周期任务'});
+        await row.waitFor();
+        assert((await row.textContent()).includes(rule==='weekly'?'每周一、五':'每日'));
+        await row.locator('[data-pause]').click();
+        await page.locator('#status').selectOption('paused');
+        await row.locator('[data-pause]').filter({hasText:'恢复'}).waitFor();
+        await row.locator('[data-edit]').click();
+        await page.locator('#cancel-form').click();
+        await row.locator('[data-pause]').click();
+        await page.locator('#status').selectOption('pending');
+        await row.locator('[data-pause]').filter({hasText:'暂停'}).waitFor();
+        await row.locator('[data-delete]').click();
+        await page.locator('#keep-task').click();
+        await row.locator('[data-delete]').click();
+        await page.locator('#confirm-delete').click();
+        await page.locator('#delete-dialog').waitFor({state:'hidden'});
+      }
+      await page.locator('#cleanup').click();
+      await page.locator('#cancel-cleanup').click();
+      await page.locator('#status').selectOption('done');
+      await page.locator('#rows tr').filter({hasText:'已完成待清理'}).waitFor();
+      await page.locator('#cleanup').click();
+      const confirmBounds=await page.locator('#confirm-cleanup').boundingBox();
+      assert(confirmBounds.y>=0&&confirmBounds.y+confirmBounds.height<=viewport.height);
+      await page.locator('#confirm-cleanup').click();
+      await page.locator('#cleanup-dialog').waitFor({state:'hidden'});
+      await page.locator('#rows .empty').waitFor();
+      await page.locator('#status').selectOption('pending');
+      await page.locator('[data-edit="invalid-time"]').waitFor();
+      assert(await page.locator('body').evaluate(element=>element.scrollWidth)<=viewport.width);
+      await host.evaluate(async()=>{await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'actions',name:'delete',args:{task_id:'invalid-time'}})});});
+      if(viewport.width===1440)await host.evaluate(async()=>{await fetch('/fixtures',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});});
+    }
+    await host.emulateMedia({colorScheme:'light'});
+    await page.locator('html').evaluate(element=>element.classList.remove('dark'));
+    assert(await page.locator('body').evaluate(element=>element.scrollWidth)<=390);
     assert.deepEqual(errors,[]);
     if(process.env.UI_SCREENSHOT){await host.screenshot({path:process.env.UI_SCREENSHOT});}
-    console.log('PASS actual Host CSP/SDK iframe: create/edit/filter, escaped text, delete confirmation/cancel, visible errors, desktop/mobile bounds');
+    console.log('PASS actual Host CSP/SDK iframe: daily/weekly create, pause/resume, invalid-time edit, cleanup cancel/confirm, delete cancel/confirm, escaped text, desktop/mobile bounds');
   } finally {
     if(browser)await browser.close();
     backend.kill();

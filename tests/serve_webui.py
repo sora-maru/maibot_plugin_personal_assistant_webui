@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
 
 
 def main():
@@ -21,7 +22,7 @@ def main():
     from maibot_sdk.context import PluginContext, PluginPaths
 
     def load(name, path):
-        spec = importlib.util.spec_from_file_location(name, path)
+        spec = importlib.util.spec_from_file_location(name, path, submodule_search_locations=[str(ROOT)] if Path(path).name == "plugin.py" else None)
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
@@ -50,6 +51,17 @@ def main():
             method = getattr(plugin, components[binding.api]["metadata"]["handler_name"])
             return await method(**body.get("args", {}))
 
+        async def seed_fixtures():
+            async with plugin._tasks_lock:
+                plugin._tasks.extend([
+                    {"id": "invalid-time", "task_text": "时间损坏待修复", "user_id": "10001",
+                     "status": "pending", "remind_at": None, "repeat_rule": "once"},
+                    {"id": "finished-task", "task_text": "已完成待清理", "user_id": "10001",
+                     "status": "done", "remind_at": 1, "repeat_rule": "once"},
+                ])
+                await plugin._save_tasks()
+            return {"success": True}
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -61,7 +73,7 @@ def main():
                 self.wfile.write(b"<!doctype html><title>MaiBot plugin compatibility test</title>")
 
             def do_POST(self):
-                if self.path != "/rpc":
+                if self.path not in {"/rpc", "/fixtures"}:
                     self.send_error(404)
                     return
                 try:
@@ -69,7 +81,8 @@ def main():
                     if not 0 < size <= 65536:
                         raise ValueError("Test request too large")
                     body = json.loads(self.rfile.read(size))
-                    result = asyncio.run_coroutine_threadsafe(invoke(body), loop).result(timeout=10)
+                    invocation = seed_fixtures() if self.path == "/fixtures" else invoke(body)
+                    result = asyncio.run_coroutine_threadsafe(invocation, loop).result(timeout=10)
                     response = {"result": result}
                 except Exception as exc:
                     response = {"error": str(exc)}

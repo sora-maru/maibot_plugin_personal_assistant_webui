@@ -1,0 +1,60 @@
+name: Compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      host_tag:
+        description: MaiBot tag
+        default: v1.5.0
+      sdk_tag:
+        description: Plugin SDK tag
+        default: v2.24.0
+  schedule:
+    - cron: '0 3 * * 1'
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/checkout@v4
+        with:
+          repository: Mai-with-u/MaiBot
+          ref: ${{ inputs.host_tag || 'v1.5.0' }}
+          path: .references/host
+      - uses: actions/checkout@v4
+        with:
+          repository: Mai-with-u/maibot-plugin-sdk
+          ref: ${{ inputs.sdk_tag || 'v2.24.0' }}
+          path: .references/sdk
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -B tools/check_compat.py --host-root .references/host --sdk-root .references/sdk --run-tests
+      - name: Compile plugin Python sources
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          sources = [path for path in Path('.').rglob('*.py') if '.references' not in path.parts]
+          for path in sources:
+              compile(path.read_text(encoding='utf-8'), str(path), 'exec')
+          print(f'PASS Python compilation: {len(sources)} files')
+          PY
+      - name: Check page JavaScript
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const html = fs.readFileSync('webui/index.html', 'utf8');
+          for (const match of html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(match[1]);
+          console.log('PASS inline JavaScript');
+          JS
+          node --check tests/test_webui_browser.cjs
+      - run: git diff --check
