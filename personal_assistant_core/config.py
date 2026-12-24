@@ -111,6 +111,10 @@ class ReminderSectionConfig(PluginConfigBase):
         description="定时清理过期备忘任务的间隔（秒），0 表示不自动清理",
         json_schema_extra=_ui("清理间隔(秒)", "默认 7200（2小时）；0=关闭自动清理"),
     )
+    web_max_delay_days: float = Field(default=365.0, ge=1.0, le=3650.0, description="网页提醒和聊天周期任务首次触发的时间上限（天）", json_schema_extra=_ui("长程提醒上限（天）", "默认 365 天"))
+    finished_retention_hours: float = Field(default=24.0, ge=0.0, le=720.0, description="单次任务终结后的保留时长（小时）", json_schema_extra=_ui("终结记录保留（小时）", "默认 24 小时"))
+    max_retry_count: int = Field(default=2, ge=0, le=5, description="单次任务发送失败后的自动重试次数", json_schema_extra=_ui("自动重试次数", "默认 2 次"))
+    retry_backoff_sec: float = Field(default=60.0, ge=5.0, le=3600.0, description="首次自动重试等待秒数，后续逐次翻倍", json_schema_extra=_ui("首次重试等待（秒）", "默认 60 秒"))
     max_tasks_per_user: int = Field(
         default=20,
         ge=1,

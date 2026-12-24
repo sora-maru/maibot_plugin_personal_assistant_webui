@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## v1.7.0
+
+### 修复
+- 修复艾特 bot 直接创建带时间且无媒体的周期提醒时漏传重复规则的问题，完整保留每日/工作日/每周/每月/固定间隔字段。
+- 修复单次任务失败即被删除、导致 WebUI「失败」筛选不可见且无法重试的问题：单次成功清理附件后保留 `done` 记录（受 `reminder.finished_retention_hours` 控制自动清理），失败按 `reminder.max_retry_count` 与 `reminder.retry_backoff_sec` 指数退避重试，超限保留 `failed` 记录与附件供一键重发。
+- 修复调度循环不动态重读 `poll_interval_sec` / `cleanup_interval_sec` 的热重载问题、私聊不可用转群聊时丢弃降级提示标志的问题，以及 WebUI 修改用户/群组/平台后残留陈旧 `source_stream` 的问题。
+- 对齐聊天指令/Tool 与多平台语义：`/备忘查`、`/备忘删` 与 LLM 工具按 `(source_platform, user_id)` 隔离并支持 `paused`/`failed` 与重复标签；`/备忘清理` 保护发送中与周期任务；私聊放行全部 `/备忘` 家族指令。
+
+### 新增与优化
+- 新增 `monthly`（每月指定日期，短月如 2 月自动对齐月底且次月不漂移）与 `interval`（固定间隔 0.5–8760 小时）周期规则；拆分 `reminder.web_max_delay_days`（默认 365 天）避免 WebUI 与合理周期任务被 24 小时聊天上限误拦。
+- 新增 `/备忘暂停 <id>`、`/备忘恢复 <id>` 与 LLM 工具 `reminder_toggle_pause`（恢复过期周期任务自动顺延）。
+- WebUI 管理页新增快捷时间按钮（15分钟后/1小时后/今晚20:00/明早09:00）、每月/间隔表单与筛选、失败原因与重试次数展示、一键重试（`memo_web_retry`）、附件查看弹窗（`memo_web_media`）以及 JSON 备份导出/导入（`memo_web_export`/`memo_web_import`，导入强制忽略外部附件路径）。
+- 进一步将 WebUI API、调度投递、捕获窗口与指令工具拆入 `personal_assistant_core/`，`plugin.py` 精简为声明与生命周期入口；GitHub Actions CI 新增真浏览器 Playwright 端到端回归 `webui-browser` job。
+
 ## v1.6.0
 
 - 将单文件拆为插件专属 `personal_assistant_core` 内部包，真实 Host 方式加载；保留配置键、默认值、配置版本 1.0.0、9 项能力和旧取消接口。
@@ -94,3 +108,4 @@
 - 任务创建确认成功后回发附件图。
 - 相对时间（一分钟后 / 半小时后 / 1小时30分后 / 明天下午3点 / 今晚8点 / 中文数字）解析兜底。
 - 渠道规则稳定化：不再依赖"私聊流是否恰好存在"，群聊任务固定群聊@、私聊任务固定私聊。
+- 扩展 WebUI 长程提醒上限，修复艾特创建周期规则丢失与私聊降级提示。

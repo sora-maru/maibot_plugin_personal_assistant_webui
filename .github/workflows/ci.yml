@@ -58,3 +58,32 @@ jobs:
           JS
           node --check tests/test_webui_browser.cjs
       - run: git diff --check
+  webui-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/checkout@v4
+        with:
+          repository: Mai-with-u/MaiBot
+          ref: ${{ inputs.host_tag || 'v1.5.0' }}
+          path: .references/host
+      - uses: actions/checkout@v4
+        with:
+          repository: Mai-with-u/maibot-plugin-sdk
+          ref: ${{ inputs.sdk_tag || 'v2.24.0' }}
+          path: .references/sdk
+      - run: python -m pip install -r requirements-dev.txt
+      - run: npm install --no-save --prefix /tmp/pw playwright
+      - run: /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+      - run: node tests/test_webui_browser.cjs
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw/node_modules/playwright
+          MAIBOT_HOST_ROOT: .references/host
+          SDK_ROOT: .references/sdk
+          TEST_PYTHON: python

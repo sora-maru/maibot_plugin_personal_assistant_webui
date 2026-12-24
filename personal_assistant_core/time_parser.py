@@ -3,8 +3,10 @@ from __future__ import annotations
 import math
 import re
 import time
+from calendar import monthrange
 from datetime import datetime, timedelta
 from typing import Any
+REPEAT_RULES = {"once", "daily", "weekdays", "weekly", "monthly", "interval"}
 
 def _safe_remind_at(value: Any) -> float | None:
     if isinstance(value, bool):
@@ -21,7 +23,7 @@ def _safe_remind_at(value: Any) -> float | None:
 
 def _reminder_deadline(task: dict[str, Any]) -> float:
     """无效时间仅在比较时视为无限远，避免误触发或误清理。"""
-    timestamp = _safe_remind_at(task.get("remind_at"))
+    timestamp = _safe_remind_at(task.get("next_retry_at")) or _safe_remind_at(task.get("remind_at"))
     return timestamp if timestamp is not None else math.inf
 
 
@@ -133,7 +135,7 @@ def normalize_repeat_rule(value: Any = None, repeat_daily: bool = False) -> str:
     if value is None:
         return "daily" if repeat_daily else "once"
     rule = str(value).strip().lower()
-    if rule not in {"once", "daily", "weekdays", "weekly"}:
+    if rule not in REPEAT_RULES:
         raise ValueError("重复方式无效")
     return rule
 
@@ -146,6 +148,34 @@ def normalize_repeat_weekdays(value: Any = None) -> list[int]:
     return sorted(set(value))
 
 
+def normalize_monthday(value: Any, remind_at: Any = None) -> int:
+    if value is None or value == "":
+        timestamp = _safe_remind_at(remind_at)
+        return datetime.fromtimestamp(timestamp).day if timestamp is not None else 1
+    if isinstance(value, bool):
+        raise ValueError("每月重复日期必须是 1 至 31 的整数")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped.isdigit():
+            raise ValueError("每月重复日期必须是 1 至 31 的整数")
+        value = int(stripped)
+    if type(value) is not int or not 1 <= value <= 31:
+        raise ValueError("每月重复日期必须是 1 至 31 的整数")
+    return value
+
+
+def normalize_interval_hours(value: Any) -> float:
+    if value is None or value == "" or isinstance(value, bool):
+        raise ValueError("重复间隔必须介于 0.5 和 8760 小时之间")
+    try:
+        hours = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("重复间隔必须介于 0.5 和 8760 小时之间") from exc
+    if not math.isfinite(hours) or not 0.5 <= hours <= 8760:
+        raise ValueError("重复间隔必须介于 0.5 和 8760 小时之间")
+    return hours
+
+
 def repeat_fields(task: dict[str, Any]) -> dict[str, Any]:
     try:
         rule = normalize_repeat_rule(task.get("repeat_rule"), bool(task.get("repeat_daily")))
@@ -155,11 +185,51 @@ def repeat_fields(task: dict[str, Any]) -> dict[str, Any]:
         days = normalize_repeat_weekdays(task.get("repeat_weekdays")) if rule == "weekly" else []
     except ValueError:
         days = []
-    return {"repeat_rule": rule, "repeat_weekdays": days, "repeat_daily": rule == "daily",
-            "repeat_label": format_repeat_label(rule, days)}
+    try:
+        monthday = normalize_monthday(task.get("repeat_monthday"), task.get("remind_at")) if rule == "monthly" else None
+    except ValueError:
+        monthday = None
+    try:
+        interval = normalize_interval_hours(task.get("repeat_interval_hours")) if rule == "interval" else None
+    except ValueError:
+        interval = None
+    return {
+        "repeat_rule": rule,
+        "repeat_weekdays": days,
+        "repeat_daily": rule == "daily",
+        "repeat_monthday": monthday,
+        "repeat_interval_hours": interval,
+        "repeat_label": format_repeat_label(rule, days, monthday, interval),
+    }
+
+
+def extract_repeat_parts(value: Any) -> tuple[str, list[int], int | None, float | None]:
+    """从 ReminderResult 或 (rule, days) 元组安全提取全部周期字段。"""
+    if isinstance(value, ReminderResult):
+        return (
+            value.repeat_rule,
+            list(value.repeat_weekdays or []),
+            value.repeat_monthday,
+            value.repeat_interval_hours,
+        )
+    if isinstance(value, tuple) and len(value) >= 2:
+        return str(value[0] or "once"), list(value[1] or []), None, None
+    return "once", [], None, None
 
 
 def detect_repeat_from_text(text: str) -> tuple[str, list[int]]:
+    monthly = re.search(r"每月\s*(月底|月末|最后一天|([0-9]{1,2}|[一二三四五六七八九十]+)\s*[号日])", text)
+    if monthly:
+        day = _parse_cn_number(monthly[2]) if monthly[2] else 31
+        day_int = int(day) if day and 1 <= int(day) <= 31 else 31
+        return ReminderResult(("monthly", []), "monthly", [], day_int, None)
+    interval = re.search(r"每隔\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)\s*(?:个)?(小时|天|分钟)", text)
+    if interval:
+        num = _parse_cn_number(interval[1])
+        if num is not None and num > 0:
+            hours = num * {"小时": 1.0, "天": 24.0, "分钟": 1.0 / 60.0}[interval[2]]
+            if 0.5 <= hours <= 8760:
+                return ReminderResult(("interval", []), "interval", [], None, round(hours, 4))
     if re.search(r"(?:每个)?工作日", text):
         return "weekdays", []
     if re.search(r"每天|每日", text):
@@ -173,35 +243,69 @@ def detect_repeat_from_text(text: str) -> tuple[str, list[int]]:
 
 
 def compute_next_remind_at(remind_at: Any, repeat_rule: str, repeat_weekdays: Any = None,
-                           now: float | None = None) -> float:
+                           now: float | None = None, *, repeat_monthday: Any = None,
+                           repeat_interval_hours: Any = None) -> float:
     rule = normalize_repeat_rule(repeat_rule)
     days = normalize_repeat_weekdays(repeat_weekdays) if rule == "weekly" else []
-    if rule == "once" or rule == "weekly" and not days:
+    if rule == "once" or (rule == "weekly" and not days):
         raise ValueError("任务不是有效的周期任务")
     current = time.time() if now is None else now
     original = _safe_remind_at(remind_at)
     if original is None:
         raise ValueError("提醒时间无效")
+    floor_ts = max(current, original)
+    if rule == "interval":
+        step = normalize_interval_hours(repeat_interval_hours) * 3600
+        steps = math.floor((floor_ts - original) / step) + 1
+        return original + steps * step
     base = datetime.fromtimestamp(original)
     today = datetime.fromtimestamp(current)
+    if rule == "monthly":
+        day = normalize_monthday(repeat_monthday, original)
+        start_year, start_month = max((base.year, base.month), (today.year, today.month))
+        index = start_year * 12 + start_month - 1
+        for offset in range(14):
+            year, month = divmod(index + offset, 12)
+            month += 1
+            target = datetime(
+                year, month, min(day, monthrange(year, month)[1]),
+                base.hour, base.minute, base.second, base.microsecond,
+            )
+            if target.timestamp() > floor_ts:
+                return target.timestamp()
+        raise ValueError("无法计算下次提醒时间")
     candidate = datetime.combine(max(base.date() + timedelta(days=1), today.date()), base.time())
     for offset in range(8):
         target = candidate + timedelta(days=offset)
-        matches = rule == "daily" or rule == "weekdays" and target.weekday() < 5 or rule == "weekly" and target.weekday() in days
+        matches = (
+            rule == "daily"
+            or (rule == "weekdays" and target.weekday() < 5)
+            or (rule == "weekly" and target.weekday() in days)
+        )
         if matches and target.timestamp() > current:
             return target.timestamp()
     raise ValueError("无法计算下次提醒时间")
 
 
-def format_repeat_label(rule: str, weekdays: list[int] | None = None) -> str:
+def format_repeat_label(rule: str, weekdays: list[int] | None = None, monthday: int | None = None, interval_hours: float | None = None) -> str:
     if rule == "weekly":
         return "每周" + "、".join("一二三四五六日"[day] for day in (weekdays or []))
+    if rule == "monthly":
+        return f"每月 {monthday} 日" if monthday and monthday != 31 else "每月月底"
+    if rule == "interval":
+        if interval_hours:
+            if interval_hours >= 24 and interval_hours % 24 == 0:
+                return f"每 {int(interval_hours // 24)} 天"
+            return f"每隔 {interval_hours:g} 小时"
+        return "固定间隔"
     return {"once": "单次", "daily": "每日", "weekdays": "工作日"}.get(rule, "单次")
 
 
 class ReminderResult(tuple):
-    def __new__(cls, values: tuple, rule: str, weekdays: list[int]):
+    def __new__(cls, values: tuple, rule: str, weekdays: list[int], monthday: int | None = None, interval_hours: float | None = None):
         result = super().__new__(cls, values)
         result.repeat_rule = rule
         result.repeat_weekdays = weekdays
+        result.repeat_monthday = monthday
+        result.repeat_interval_hours = interval_hours
         return result

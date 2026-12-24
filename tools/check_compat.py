@@ -69,7 +69,9 @@ def main():
     examples = {"list": {"query": "", "status": "pending", "repeat": "daily"},
                 "create": {"payload": "{}"}, "update": {"task_id": "example", "payload": "{}"},
                 "delete": {"task_id": "example"}, "cancel": {"task_id": "example"},
-                "toggle_pause": {"task_id": "example"}, "cleanup": {"scope": "finished"}}
+                "toggle_pause": {"task_id": "example"}, "cleanup": {"scope": "finished"},
+                "retry": {"task_id": "example"}, "export": {}, "import": {"payload": "{}"},
+                "media": {"task_id": "example"}}
     for page in extension.pages:
         for name, binding in {**page.queries, **page.actions}.items():
             component = components[binding.api]

@@ -32,6 +32,20 @@
               "max_length": 20
             }
           }
+        },
+        "export": {
+          "api": "memo_web_export",
+          "parameters": {}
+        },
+        "media": {
+          "api": "memo_web_media",
+          "parameters": {
+            "task_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 80
+            }
+          }
         }
       },
       "actions": {
@@ -97,6 +111,26 @@
               "type": "string",
               "required": false,
               "max_length": 20
+            }
+          }
+        },
+        "retry": {
+          "api": "memo_web_retry",
+          "parameters": {
+            "task_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 80
+            }
+          }
+        },
+        "import": {
+          "api": "memo_web_import",
+          "parameters": {
+            "payload": {
+              "type": "string",
+              "required": true,
+              "max_length": 65536
             }
           }
         }

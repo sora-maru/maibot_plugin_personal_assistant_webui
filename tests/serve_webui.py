@@ -52,13 +52,35 @@ def main():
             return await method(**body.get("args", {}))
 
         async def seed_fixtures():
+            media_dir = Path(temporary) / "media" / "media-task"
+            media_dir.mkdir(parents=True, exist_ok=True)
+            png_path = media_dir / "0.png"
+            # 1x1 透明 PNG
+            import base64
+            png_path.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+            ))
+            import time as _time
             async with plugin._tasks_lock:
-                plugin._tasks.extend([
+                existing_ids = {t.get("id") for t in plugin._tasks}
+                seeds = [
                     {"id": "invalid-time", "task_text": "时间损坏待修复", "user_id": "10001",
                      "status": "pending", "remind_at": None, "repeat_rule": "once"},
                     {"id": "finished-task", "task_text": "已完成待清理", "user_id": "10001",
                      "status": "done", "remind_at": 1, "repeat_rule": "once"},
-                ])
+                    {"id": "failed-task", "task_text": "发送失败待重试", "user_id": "10001",
+                     "status": "failed", "remind_at": 1, "repeat_rule": "once",
+                     "retry_count": 2, "last_status": "failed", "last_error": "连接超时"},
+                    {"id": "media-task", "task_text": "带附件提醒", "user_id": "10001",
+                     "status": "pending", "remind_at": _time.time() + 7200, "repeat_rule": "once",
+                     "media": [
+                         {"kind": "image", "path": str(png_path), "name": "demo.png", "mime": "image/png"},
+                         {"kind": "file", "file_ref": "file_1", "name": "说明书.pdf", "mime": "application/pdf"},
+                     ]},
+                ]
+                for item in seeds:
+                    if item["id"] not in existing_ids:
+                        plugin._tasks.append(item)
                 await plugin._save_tasks()
             return {"success": True}
 

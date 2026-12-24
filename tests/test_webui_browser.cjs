@@ -151,6 +151,89 @@ async function main() {
       }
       await page.locator('#cleanup').click();
       await page.locator('#cancel-cleanup').click();
+      await page.locator('#status').selectOption('failed');
+      const failedRow = page.locator('#rows tr').filter({hasText:'发送失败待重试'});
+      await failedRow.waitFor();
+      assert((await failedRow.textContent()).includes('连接超时'));
+      assert((await failedRow.textContent()).includes('重试 2/2'));
+      await failedRow.locator('[data-retry]').click();
+      await page.locator('#status').selectOption('pending');
+      await page.locator('#rows tr').filter({hasText:'发送失败待重试'}).waitFor();
+
+      // 验证附件查看弹窗（图片 + 文件，严格 CSP 无报错）
+      await page.locator('[data-media="media-task"]').click();
+      await page.locator('#media-dialog img.media-img').waitFor();
+      assert((await page.locator('#media-list').textContent()).includes('说明书.pdf'));
+      await page.locator('#media-dialog [data-close="media-dialog"]').first().click();
+      await page.locator('#media-dialog').waitFor({state:'hidden'});
+
+      // 验证快捷时间 + monthly / interval 创建、回填与筛选
+      await page.locator('#add').click();
+      await page.locator('[data-quick="900"]').click();
+      const quickVal = await page.locator('#remind-at').inputValue();
+      const quickDiff = (new Date(quickVal).getTime() - Date.now()) / 1000;
+      assert(quickDiff > 780 && quickDiff <= 960, `Quick 15m out of range: ${quickDiff}`);
+      await page.locator('#task-text').fill('月度账单');
+      await page.locator('#user-id').fill('10001');
+      await page.locator('#repeat-rule').selectOption('monthly');
+      await page.locator('#monthday').fill('15');
+      await page.locator('#save').click();
+      await page.locator('#editor').waitFor({state:'hidden'});
+      await page.locator('#repeat').selectOption('monthly');
+      const monthRow = page.locator('#rows tr').filter({hasText:'月度账单'});
+      await monthRow.waitFor();
+      assert((await monthRow.textContent()).includes('每月 15 日'));
+      await monthRow.locator('[data-edit]').click();
+      assert.equal(await page.locator('#monthday').inputValue(), '15');
+      await page.locator('#cancel-form').click();
+      await monthRow.locator('[data-delete]').click();
+      await page.locator('#confirm-delete').click();
+      await page.locator('#delete-dialog').waitFor({state:'hidden'});
+
+      await page.locator('#add').click();
+      await page.locator('#task-text').fill('间隔巡检');
+      await page.locator('#user-id').fill('10001');
+      await page.locator('#repeat-rule').selectOption('interval');
+      await page.locator('#interval-hours').fill('4');
+      await page.locator('#save').click();
+      await page.locator('#editor').waitFor({state:'hidden'});
+      await page.locator('#repeat').selectOption('interval');
+      const intervalRow = page.locator('#rows tr').filter({hasText:'间隔巡检'});
+      await intervalRow.waitFor();
+      assert((await intervalRow.textContent()).includes('每隔 4 小时'));
+      await intervalRow.locator('[data-edit]').click();
+      assert.equal(await page.locator('#interval-hours').inputValue(), '4');
+      await page.locator('#cancel-form').click();
+      await intervalRow.locator('[data-delete]').click();
+      await page.locator('#confirm-delete').click();
+      await page.locator('#delete-dialog').waitFor({state:'hidden'});
+      await page.locator('#repeat').selectOption('all');
+
+      // 验证导出与导入弹窗
+      await page.locator('#export').click();
+      await page.locator('#export-dialog').waitFor({state:'visible'});
+      const exported = JSON.parse(await page.locator('#export-json').inputValue());
+      assert(Array.isArray(exported) && exported.length >= 2);
+      await page.locator('#export-dialog [data-close="export-dialog"]').first().click();
+      await page.locator('#export-dialog').waitFor({state:'hidden'});
+
+      await page.locator('#import').click();
+      await page.locator('#import-dialog').waitFor({state:'visible'});
+      const importPayload = JSON.stringify([
+        {task_text:'导入测试任务', user_id:'10001', source_platform:'qq', remind_at:Math.floor(Date.now()/1000)+5400, repeat_rule:'once'},
+        {task_text:'', user_id:'10001', remind_at:1},
+      ]);
+      await page.locator('#import-json').fill(importPayload);
+      await page.locator('#submit-import').click();
+      await page.locator('#import-result').filter({hasText:'导入成功 1 条，跳过 1 条'}).waitFor();
+      await page.locator('#import-dialog [data-close="import-dialog"]').first().click();
+      await page.locator('#import-dialog').waitFor({state:'hidden'});
+      const importedRow = page.locator('#rows tr').filter({hasText:'导入测试任务'});
+      await importedRow.waitFor();
+      await importedRow.locator('[data-delete]').click();
+      await page.locator('#confirm-delete').click();
+      await page.locator('#delete-dialog').waitFor({state:'hidden'});
+
       await page.locator('#status').selectOption('done');
       await page.locator('#rows tr').filter({hasText:'已完成待清理'}).waitFor();
       await page.locator('#cleanup').click();
@@ -162,7 +245,9 @@ async function main() {
       await page.locator('#status').selectOption('pending');
       await page.locator('[data-edit="invalid-time"]').waitFor();
       assert(await page.locator('body').evaluate(element=>element.scrollWidth)<=viewport.width);
-      await host.evaluate(async()=>{await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'actions',name:'delete',args:{task_id:'invalid-time'}})});});
+      for(const tid of ['invalid-time','failed-task','media-task']){
+        await host.evaluate(async id=>{await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'actions',name:'delete',args:{task_id:id}})});}, tid);
+      }
       if(viewport.width===1440)await host.evaluate(async()=>{await fetch('/fixtures',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});});
     }
     await host.emulateMedia({colorScheme:'light'});
@@ -170,7 +255,7 @@ async function main() {
     assert(await page.locator('body').evaluate(element=>element.scrollWidth)<=390);
     assert.deepEqual(errors,[]);
     if(process.env.UI_SCREENSHOT){await host.screenshot({path:process.env.UI_SCREENSHOT});}
-    console.log('PASS actual Host CSP/SDK iframe: daily/weekly create, pause/resume, invalid-time edit, cleanup cancel/confirm, delete cancel/confirm, escaped text, desktop/mobile bounds');
+    console.log('PASS actual Host CSP/SDK iframe: daily/weekly/monthly/interval, quick-time, pause/resume, failed retry, media preview, export/import, cleanup, desktop/mobile bounds');
   } finally {
     if(browser)await browser.close();
     backend.kill();

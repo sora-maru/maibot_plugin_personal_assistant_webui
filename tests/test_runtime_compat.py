@@ -422,7 +422,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_time_reminder_still_cleans_up(self):
         task = await self.due_task(repeat_daily=False)
         await self.plugin._fire_reminder(task)
-        self.assertEqual(self.plugin._tasks, [])
+        self.assertEqual(self.plugin._tasks[0]["status"], "done")
 
     async def test_cleanup_keeps_overdue_pending_and_sending_tasks(self):
         task = await self.due_task(repeat_daily=False)
@@ -457,7 +457,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 groups = [args["group_id"] for name, args in self.calls if name == "chat.get_stream_by_group_id"]
                 self.assertEqual(groups, ["20001"])
                 self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.custom", "send.text"])
-                self.assertEqual([(item["id"], item["status"]) for item in self.plugin._tasks], [("broken", "pending")])
+                self.assertEqual([(item["id"], item["status"]) for item in self.plugin._tasks], [("broken", "pending"), ("valid", "done")])
                 await self.plugin.web_update_task("broken", self.payload())
                 self.assertGreater((await self.plugin.web_list_tasks())["tasks"][0]["remind_at"], time.time())
 
@@ -697,6 +697,172 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_capture(key)
         self.assertEqual(self.plugin._tasks[0]["repeat_rule"], "weekdays")
         self.assertEqual(self.plugin._tasks[0]["repeat_weekdays"], [])
+
+    async def test_direct_mention_create_preserves_repeat_rules(self):
+        future = (datetime.now() + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        cases = (
+            ("每天早上提醒喝水", {"task_text": "喝水", "remind_at": future}, "daily", [], None, None),
+            ("每月15号提醒交费", {"task_text": "交费", "remind_at": future}, "monthly", [], 15, None),
+            ("每隔3小时站起来活动", {"task_text": "活动", "remind_at": future}, "interval", [], None, 3.0),
+        )
+        for text, plan, rule, days, monthday, interval in cases:
+            with self.subTest(rule=rule):
+                self.plugin._tasks = []
+                self.plugin._detect_is_task = AsyncMock(return_value=(True, "auto"))
+                self.plugin._llm_generate = AsyncMock(return_value={"success": True, "response": json.dumps(plan)})
+                self.plugin._announce_result = AsyncMock()
+                msg = {**self.capture_message(text=text), "is_at": True}
+                res = await self.plugin.hook_receive(message=msg)
+                self.assertEqual(res, {"action": "abort"})
+                self.assertEqual(len(self.plugin._tasks), 1)
+                task = self.plugin._tasks[0]
+                self.assertEqual(task["repeat_rule"], rule)
+                self.assertEqual(task["repeat_weekdays"], days)
+                self.assertEqual(task["repeat_monthday"], monthday)
+                self.assertEqual(task["repeat_interval_hours"], interval)
+
+    async def test_one_time_failure_retries_with_backoff_then_keeps_failed_and_media(self):
+        self.plugin.set_plugin_config({
+            "plugin": {"config_version": "1.0.0"},
+            "reminder": {"max_retry_count": 2, "retry_backoff_sec": 30.0, "finished_retention_hours": 24.0},
+        })
+        task = await self.due_task(repeat_daily=False)
+        media_dir = self.root / "media" / task["id"]
+        media_dir.mkdir(parents=True, exist_ok=True)
+        img = media_dir / "0.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\nretry")
+        task["media"] = [{"kind": "image", "path": str(img), "name": "0.png", "mime": "image/png"}]
+
+        # 强制发送失败并包含本机路径，验证脱敏与指数退避
+        async def fail_text(*args, **kwargs):
+            raise RuntimeError(f"send failed at {img}")
+
+        self.plugin._send_text_split = fail_text
+        await self.plugin._fire_reminder(task)
+        self.assertEqual(task["status"], "pending")
+        self.assertEqual(task["retry_count"], 1)
+        self.assertGreater(task["next_retry_at"], time.time() + 20)
+        self.assertIn("<path>", task["last_error"])
+        self.assertTrue(img.is_file())
+
+        # 未到 next_retry_at 时 _tick 不重复触发
+        self.calls.clear()
+        await self.plugin._tick()
+        self.assertFalse(any(cap.startswith("send.") for cap, _ in self.calls))
+
+        # 第 2 次重试失败：backoff 翻倍至 60s
+        task["next_retry_at"] = time.time() - 1
+        await self.plugin._fire_reminder(task)
+        self.assertEqual(task["status"], "pending")
+        self.assertEqual(task["retry_count"], 2)
+        self.assertGreater(task["next_retry_at"], time.time() + 50)
+
+        # 第 3 次达到上限：标记 failed，保留记录和附件
+        task["next_retry_at"] = time.time() - 1
+        await self.plugin._fire_reminder(task)
+        self.assertEqual(task["status"], "failed")
+        self.assertIsNone(task["next_retry_at"])
+        self.assertTrue(img.is_file())
+
+        # 刚失败不久（< 24h）不会被定时清理误删
+        self.assertEqual(await self.plugin._cleanup_expired_tasks(), 0)
+        self.assertEqual(len(self.plugin._tasks), 1)
+
+        # 超过保留期后会被自动清理并删附件
+        task["last_run_at"] = time.time() - 25 * 3600
+        self.assertEqual(await self.plugin._cleanup_expired_tasks(), 1)
+        self.assertEqual(self.plugin._tasks, [])
+        self.assertFalse(img.exists())
+
+    async def test_private_fallback_appends_notice_in_group_delivery(self):
+        task = await self.due_task(repeat_daily=False, channel_pref="private")
+        self.plugin._resolve_reminder_stream = AsyncMock(return_value=({"stream_id": "group_stream", "is_group": True}, True))
+        self.plugin._build_reminder_text = AsyncMock(return_value="该吃药啦")
+        sent_texts = []
+
+        async def record_text(text, stream_id):
+            sent_texts.append((text, stream_id))
+
+        self.plugin._send_text_split = record_text
+        await self.plugin._fire_reminder(task)
+        self.assertEqual(len(sent_texts), 1)
+        self.assertIn("私聊暂时不可用", sent_texts[0][0])
+        self.assertEqual(sent_texts[0][1], "group_stream")
+
+    async def test_commands_and_tools_platform_isolation_pause_resume_and_safe_clean(self):
+        future = time.time() + 7200
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "admin": {"admin_ids": ["qq:90001"]}})
+        self.plugin._tasks = [
+            {
+                "id": "aaaaaaaa1111", "user_id": "OpenID_Case", "source_platform": "qq_official",
+                "task_text": "官方每日", "remind_at": 100, "status": "pending",
+                "repeat_rule": "daily", "repeat_daily": True,
+            },
+            {
+                "id": "bbbbbbbb2222", "user_id": "OpenID_Case", "source_platform": "qq",
+                "task_text": "QQ同名任务", "remind_at": future, "status": "pending", "repeat_rule": "once",
+            },
+            {
+                "id": "cccccccc3333", "user_id": "10001", "source_platform": "qq",
+                "task_text": "正在发送", "remind_at": 100, "status": "sending", "repeat_rule": "once",
+            },
+            {
+                "id": "dddddddd4444", "user_id": "10001", "source_platform": "qq",
+                "task_text": "已终结单次", "remind_at": 100, "status": "done", "repeat_rule": "once",
+            },
+        ]
+        # 平台隔离 + 保护非 QQ 大小写 ID
+        official_msg = self.capture_message(platform="qq_official", user="OpenID_Case", group="")
+        listed = await self.plugin.tool_list_mine(stream_id="s1", message=official_msg)
+        self.assertEqual([t["id"] for t in listed["tasks"]], ["aaaaaaaa"])
+        self.assertEqual(listed["tasks"][0]["repeat"], "每日")
+
+        # 聊天暂停与恢复（恢复过期任务自动顺延至未来）
+        ok, reply, _ = await self.plugin.cmd_toggle_pause(
+            matched_groups={"verb": "暂停", "id": "aaaaaaaa"}, message=official_msg, stream_id="s1"
+        )
+        self.assertTrue(ok)
+        self.assertIn("已暂停", reply)
+        self.assertEqual(self.plugin._tasks[0]["status"], "paused")
+
+        # 暂停态在 /备忘查 与 tool_list_mine 中仍可见
+        _, list_text, _ = await self.plugin.cmd_list(message=official_msg, stream_id="s1")
+        self.assertIn("[已暂停]", list_text)
+        self.assertIn("[每日]", list_text)
+
+        # 通过 LLM Tool 恢复过期周期任务，自动顺延到未来
+        resumed = await self.plugin.tool_toggle_pause(task_id="aaaaaaaa", action="resume", stream_id="s1", message=official_msg)
+        self.assertTrue(resumed["success"])
+        self.assertEqual(self.plugin._tasks[0]["status"], "pending")
+        self.assertGreater(self.plugin._tasks[0]["remind_at"], time.time())
+
+        # 私聊发 /备忘暂停 时 hook_receive 放行不拦截
+        private_cmd = self.capture_message(platform="qq_official", user="OpenID_Case", group="", text="/备忘暂停 aaaaaaaa")
+        self.assertIsNone(await self.plugin.hook_receive(message=private_cmd))
+
+        # 管理员 /备忘清理 expired 仅删已终结单次；all 跳过 sending
+        admin_msg = self.capture_message(platform="qq", user="90001")
+        await self.plugin.cmd_admin_clean(_scope="expired", message=admin_msg, stream_id="s1")
+        self.assertEqual({t["id"] for t in self.plugin._tasks}, {"aaaaaaaa1111", "bbbbbbbb2222", "cccccccc3333"})
+        await self.plugin.cmd_admin_clean(_scope="all", message=admin_msg, stream_id="s1")
+        self.assertEqual([t["id"] for t in self.plugin._tasks], ["cccccccc3333"])
+
+    async def test_scheduler_loop_reloads_poll_interval_dynamically(self):
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+            if len(slept) == 1:
+                self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "reminder": {"poll_interval_sec": 3.5}})
+            else:
+                raise asyncio.CancelledError
+
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0"}, "reminder": {"poll_interval_sec": 0.5, "cleanup_interval_sec": 0.0}})
+        self.plugin._tick = AsyncMock()
+        scheduler_mod = sys.modules[module.__name__ + ".personal_assistant_core.scheduler"]
+        with patch.object(scheduler_mod.asyncio, "sleep", side_effect=fake_sleep):
+            await self.plugin._scheduler_loop()
+        self.assertEqual(slept, [0.5, 3.5])
 
     async def test_media_cleanup_never_deletes_outside_task_directory(self):
         outside = self.root / "keep.txt"

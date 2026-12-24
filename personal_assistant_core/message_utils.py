@@ -157,3 +157,43 @@ def matches_admin(admin_ids: list[str], user_id: str, platform: str = "") -> boo
         elif value and extract_plain_id(value) == extract_plain_id(identity):
             return True
     return False
+
+
+def normalize_platform(value: Any) -> str:
+    return str(value or "").strip().lower() or "qq"
+
+
+def normalize_user_id_for_platform(user_id: Any, platform: Any = "qq") -> str:
+    """规范化用户标识：QQ 平台忽略前缀并小写，其它平台仅剥离同平台前缀以保留大小写。"""
+    text = str(user_id or "").strip()
+    plat = normalize_platform(platform)
+    if not text:
+        return ""
+    if plat == "qq":
+        return extract_plain_id(text)
+    if ":" in text:
+        prefix, rest = text.split(":", 1)
+        if prefix.strip().lower() == plat:
+            return rest.strip()
+    return text
+
+
+def same_user_identity(task: dict[str, Any], user_id: Any, platform: Any = "qq") -> bool:
+    """判断任务是否属于指定平台与用户（无 source_platform 的旧数据默认视为 qq）。"""
+    req_plat = normalize_platform(platform)
+    task_plat = normalize_platform(task.get("source_platform"))
+    if req_plat != task_plat:
+        return False
+    req_uid = normalize_user_id_for_platform(user_id, req_plat)
+    task_uid = normalize_user_id_for_platform(task.get("user_id"), task_plat)
+    return bool(req_uid) and req_uid == task_uid
+
+
+def sanitize_error_text(error: Any, max_length: int = 200) -> str:
+    """清洗并截断错误信息，避免暴露本机绝对文件路径。"""
+    text = str(error or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"[A-Za-z]:\\[^\s'\",;:]+", "<path>", text)
+    text = re.sub(r"/(?:Users|home|var|tmp|opt|etc|root)/[^\s'\",;:]+", "<path>", text)
+    return " ".join(text.split())[:max_length]
