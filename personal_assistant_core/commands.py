@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime
 from typing import Any
 
 from .config import _CMD_DENIED_MSG, _STATUS_DONE, _STATUS_FAILED, _STATUS_PENDING, _STATUS_REJECTED
 from .message_utils import (
+    message_components,
     message_reply_id,
     message_text,
     normalize_user_id_for_platform,
     same_user_identity,
+    seg_data,
+    seg_field,
+    seg_type,
 )
 from .time_parser import (
     _format_reminder_time,
@@ -23,8 +28,75 @@ from .time_parser import (
 )
 
 
+COMMAND_PATTERNS = {
+    "memo_create": r"^\s*/备忘(?:\s+(?P<text>[\s\S]+))?$",
+    "memo_switch": r"^\s*/备忘开关\s*(?P<state>on|off|开|关|启用|停用)?\s*$",
+    "memo_list": r"^\s*/备忘查\s*$",
+    "memo_pause": r"^\s*/备忘(?P<verb>暂停|恢复)\s*(?P<id>[0-9a-fA-F]{8,})?\s*$",
+    "memo_delete": r"^\s*/备忘删\s*(?P<id>[0-9a-fA-F]{8,})?\s*$",
+    "memo_admin_all": r"^\s*/备忘管理\s*$",
+    "memo_admin_clean": r"^\s*/备忘清理\s*(?P<scope>expired|all|过期|全部)?\s*$",
+}
+
+
+def is_memo_command(text: str) -> bool:
+    return any(re.fullmatch(pattern, text) for pattern in COMMAND_PATTERNS.values())
+
+
 class CommandsMixin:
     """聊天指令、LLM Tool 实现与配置写入。"""
+
+    async def _impl_at_command_rewrite(self, **kwargs: Any) -> dict[str, Any] | None:
+        message = kwargs.get("message")
+        if not isinstance(message, dict) or message.get("is_notify") or await self._is_bot_message(message):
+            return None
+        text = str(message.get("processed_plain_text") or "").strip()
+        if not text.startswith("@"):
+            return None
+
+        components = message_components(message)
+        if any(seg_type(segment) == "at" for segment in components):
+            account_id = str(message.get("account_id") or "").strip()
+            platform = self._extract_platform(message)
+            bot_ids = set() if account_id else await self._get_bot_ids_for_platform(platform)
+            stripped_bot_at = False
+            for segment in components:
+                kind = seg_type(segment)
+                if kind == "text" and not seg_data(segment):
+                    continue
+                if kind != "at":
+                    break
+                target = str(seg_field(segment, "target_user_id"))
+                is_self = target == account_id if account_id else normalize_user_id_for_platform(target, platform) in bot_ids
+                if not is_self:
+                    break
+                name = seg_field(segment, "target_user_cardname") or seg_field(segment, "target_user_nickname") or target
+                prefix = f"@{name}"
+                if not text.startswith(prefix):
+                    break
+                remainder = text[len(prefix):]
+                if remainder and not remainder[0].isspace():
+                    break
+                text = remainder.lstrip()
+                stripped_bot_at = True
+            if not stripped_bot_at:
+                return None
+        else:
+            if message.get("is_at") is not True and message.get("is_mentioned") is not True:
+                return None
+            text, count = re.subn(r"^(?:@\S+(?:\s+|$))+", "", text)
+            if not count:
+                return None
+
+        body = text.strip()
+        if not body or body.startswith("//"):
+            return None
+        candidate = "/" + body.removeprefix("/")
+        if not is_memo_command(candidate):
+            return None
+        updated = dict(message)
+        updated["processed_plain_text"] = candidate
+        return {"action": "continue", "modified_kwargs": {"message": updated}}
 
     async def _is_command_authorized(self, message: Any) -> bool:
         return self._is_admin(self._extract_user(message), self._extract_platform(message))

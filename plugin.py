@@ -19,7 +19,7 @@ from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
 from .personal_assistant_core.capture import CaptureMixin
-from .personal_assistant_core.commands import CommandsMixin
+from .personal_assistant_core.commands import COMMAND_PATTERNS, CommandsMixin
 from .personal_assistant_core.config import (
     SUPPORTED_CONFIG_VERSION,
     AdminSectionConfig,
@@ -110,6 +110,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
         self._captures: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._capture_timers: dict[tuple[str, str, str, str], asyncio.Task] = {}
         self._bot_ids_cache: set[str] | None = None
+        self._bot_ids_by_platform_cache: dict[str, set[str]] | None = None
+        self._bot_ids_generation: int = 0
         self._personality_cache: dict[str, str] | None = None
         self._reject_logged = False
 
@@ -120,7 +122,9 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
         data_dir.mkdir(parents=True, exist_ok=True)
         (data_dir / "media").mkdir(parents=True, exist_ok=True)
         await self._load_tasks()
+        self._bot_ids_generation += 1
         self._bot_ids_cache = None
+        self._bot_ids_by_platform_cache = None
         self._personality_cache = None
         if self.config.plugin.enabled:
             self._start_scheduler()
@@ -148,7 +152,9 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
                 await self._stop_scheduler()
         elif scope == "bot":
             self._personality_cache = None
+            self._bot_ids_generation += 1
             self._bot_ids_cache = None
+            self._bot_ids_by_platform_cache = None
 
     # ==================== 路径与持久化 ====================
 
@@ -182,24 +188,39 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
 
     # ==================== 全局配置读取 ====================
 
-    async def _get_bot_ids(self) -> set[str]:
-        if self._bot_ids_cache is None:
-            ids: set[str] = set()
+    async def _get_bot_ids_for_platform(self, platform: str) -> set[str]:
+        if self._bot_ids_by_platform_cache is None:
+            if self._bot_ids_cache is not None:
+                return self._bot_ids_cache
+            generation = self._bot_ids_generation
+            ids: dict[str, set[str]] = {}
             try:
-                qq = await self.ctx.config.get("bot.qq_account", "")
-                if qq:
-                    ids.add(extract_plain_id(qq))
+                primary_platform = normalize_platform(await self.ctx.config.get("bot.platform", "qq"))
+                account = normalize_user_id_for_platform(await self.ctx.config.get("bot.qq_account", ""), primary_platform)
+                if account and account != "0":
+                    ids[primary_platform] = {account}
             except Exception as exc:
-                self.ctx.logger.debug("读取 bot.qq_account 失败：%s", exc)
+                self.ctx.logger.debug("读取机器人主平台账号失败：%s", exc)
             try:
                 platforms = await self.ctx.config.get("bot.platforms", [])
                 for item in platforms or []:
-                    if isinstance(item, str) and ":" in item:
-                        ids.add(extract_plain_id(item.split(":", 1)[1]))
+                    if not isinstance(item, str) or ":" not in item:
+                        continue
+                    source, user_id = item.split(":", 1)
+                    if not source.strip():
+                        continue
+                    source = normalize_platform(source)
+                    user_id = normalize_user_id_for_platform(user_id, source)
+                    if user_id and user_id != "0":
+                        ids.setdefault(source, set()).add(user_id)
             except Exception as exc:
                 self.ctx.logger.debug("读取 bot.platforms 失败：%s", exc)
-            self._bot_ids_cache = ids
-        return self._bot_ids_cache
+            if self._bot_ids_cache is not None:
+                return self._bot_ids_cache
+            if self._bot_ids_generation != generation:
+                return set()
+            self._bot_ids_by_platform_cache = ids
+        return self._bot_ids_by_platform_cache.get(normalize_platform(platform), set())
 
     async def _get_persona_styles(self) -> dict[str, str]:
         """读取 bot 人设三件套：人格设定、行为风格、表达风格。"""
@@ -272,9 +293,19 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
 
     @HookHandler(
         "chat.receive.after_process",
-        name="memo_at_capture",
+        name="memo_at_command_rewrite",
         mode=HookMode.BLOCKING,
         order=HookOrder.EARLY,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def memo_at_command_rewrite(self, **kwargs: Any) -> dict[str, Any] | None:
+        return await self._impl_at_command_rewrite(**kwargs)
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="memo_at_capture",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.NORMAL,
         error_policy=ErrorPolicy.SKIP,
     )
     async def hook_receive(self, **kwargs: Any) -> dict[str, Any] | None:
@@ -285,7 +316,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_create",
         description="创建一条备忘任务（如：/备忘 一小时后提醒我喝水）",
-        pattern=r"^/?备忘(?:\s+(?P<text>[\s\S]+))?$",
+        pattern=COMMAND_PATTERNS["memo_create"],
+        aliases=[],
     )
     async def cmd_create(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_create(**kwargs)
@@ -293,7 +325,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_switch",
         description="全局开关备忘插件（仅超级管理员）",
-        pattern=r"^/?备忘开关\s*(?P<state>on|off|开|关|启用|停用)?\s*$",
+        pattern=COMMAND_PATTERNS["memo_switch"],
+        aliases=[],
     )
     async def cmd_switch(self, state: Any = None, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_switch(state=state, **kwargs)
@@ -301,7 +334,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_list",
         description="查看自己的备忘任务",
-        pattern=r"^/?备忘查\s*$",
+        pattern=COMMAND_PATTERNS["memo_list"],
+        aliases=[],
     )
     async def cmd_list(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_list(**kwargs)
@@ -312,7 +346,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_pause",
         description="暂停或恢复周期备忘（/备忘暂停 <id> 或 /备忘恢复 <id>）",
-        pattern=r"^/?备忘(?P<verb>暂停|恢复)\s*(?P<id>[0-9a-fA-F]{8,})?\s*$",
+        pattern=COMMAND_PATTERNS["memo_pause"],
+        aliases=[],
     )
     async def cmd_toggle_pause(self, task_id: str = "", action: str = "", **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_toggle_pause(task_id=task_id, action=action, **kwargs)
@@ -320,7 +355,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_delete",
         description="取消自己的备忘任务（/备忘删 <id>）",
-        pattern=r"^/?备忘删\s*(?P<id>[0-9a-fA-F]{8,})?\s*$",
+        pattern=COMMAND_PATTERNS["memo_delete"],
+        aliases=[],
     )
     async def cmd_delete(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_delete(**kwargs)
@@ -328,7 +364,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_admin_all",
         description="查看所有用户的备忘任务（仅超级管理员）",
-        pattern=r"^/?备忘管理\s*$",
+        pattern=COMMAND_PATTERNS["memo_admin_all"],
+        aliases=[],
     )
     async def cmd_admin_all(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_admin_all(**kwargs)
@@ -336,7 +373,8 @@ class PersonalAssistantPlugin(WebApiMixin, SchedulerMixin, CaptureMixin, Command
     @Command(
         "memo_admin_clean",
         description="清理过期或全部备忘任务（仅超级管理员）",
-        pattern=r"^/?备忘清理\s*(?P<scope>expired|all|过期|全部)?\s*$",
+        pattern=COMMAND_PATTERNS["memo_admin_clean"],
+        aliases=[],
     )
     async def cmd_admin_clean(self, _scope: str = "", **kwargs: Any) -> tuple[bool, str, int]:
         return await self._impl_cmd_admin_clean(_scope=_scope, **kwargs)

@@ -9,6 +9,7 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from maibot_sdk.context import PluginContext, PluginPaths
@@ -33,6 +34,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.image_by_hash = {}
         self.image_cap_error = False
         self.messages_by_id = {}
+        self.bot_config = {}
 
         async def rpc(method, plugin_id, payload):
             self.assertEqual(method, "cap.call")
@@ -40,7 +42,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             capability, args = payload["capability"], payload["args"]
             self.calls.append((capability, args))
             if capability == "config.get":
-                return {"success": True, "value": args.get("default", "")}
+                return {"success": True, "value": self.bot_config.get(args["key"], args.get("default", ""))}
             if capability.startswith("chat.get_stream_by_"):
                 return {"success": True, "stream": None if self.stream_missing else {"stream_id": "target-session"}}
             if capability.startswith("send."):
@@ -91,6 +93,256 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "message_info": {"user_info": {"user_id": user}, "group_info": {"group_id": group}},
             "raw_message": ([{"type": "text", "data": text}] if text else []) + (media or []),
         }
+
+    def mentioned_message(self, body):
+        message = self.capture_message(text=body)
+        message["raw_message"].insert(0, {"type": "at", "data": {
+            "target_user_id": "99999", "target_user_cardname": "群 机器人", "target_user_nickname": "bot",
+        }})
+        return dict(message, account_id="99999", processed_plain_text=f"@群 机器人 {body}", is_at=True)
+
+    async def test_at_command_rewrite_exact_match(self):
+        self.plugin._bot_ids_cache = {"99999"}
+        for body in ("备忘查 一下", "备忘录在哪里", "//备忘查", "/ 备忘查", "提醒我一小时后喝水", ""):
+            with self.subTest(body=body):
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=self.mentioned_message(body)))
+        message = self.mentioned_message("备忘 查")
+        result = await self.plugin.memo_at_command_rewrite(message=message, hook_name="chat.receive.after_process")
+        self.assertEqual(result, {"action": "continue", "modified_kwargs": {
+            "message": dict(message, processed_plain_text="/备忘 查"),
+        }})
+        self.assertEqual(message["processed_plain_text"], "@群 机器人 备忘 查")
+
+    async def test_loaded_instance_rewrites_switch_when_disabled_in_process(self):
+        self.assertEqual(self.plugin.config.plugin.config_version, "1.0.0")
+        self.plugin.set_plugin_config({"plugin": {"config_version": "1.0.0", "enabled": False}})
+        self.assertFalse(self.plugin.config.plugin.enabled)
+        message = self.mentioned_message("备忘开关 on")
+        result = await self.plugin.memo_at_command_rewrite(message=message)
+        self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘开关 on")
+
+    async def test_structured_at_takes_precedence_over_mention_flags(self):
+        self.plugin._bot_ids_cache = {"99999", "88888"}
+        message = self.mentioned_message("备忘 喝水")
+        other = {"type": "at", "data": {"target_user_id": "88888", "target_user_nickname": "群友"}}
+        for changes in (
+            {"raw_message": [other, message["raw_message"][-1]], "processed_plain_text": "@群友 备忘 喝水"},
+            {"raw_message": [other, *message["raw_message"]], "processed_plain_text": "@群友 @群 机器人 备忘 喝水"},
+            {"raw_message": [{"type": "text", "data": "前文"}, *message["raw_message"]]},
+            {"processed_plain_text": "@bot 备忘 喝水"},
+            {"processed_plain_text": "@群 机器人2 备忘 喝水"},
+            {"processed_plain_text": ""}, {"is_notify": True},
+            {"message_info": {"user_info": {"user_id": "99999"}}},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=dict(message, **changes)))
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=[]))
+        components = [{"type": "text", "data": "  "},
+                      {"type": "at", "target_user_id": "qq:99999", "target_user_nickname": "bot"},
+                      {"type": "text", "data": "备忘 喝水"}]
+        object_components = [SimpleNamespace(**segment) for segment in components]
+        for raw in ({"components": components}, SimpleNamespace(components=object_components)):
+            with self.subTest(raw=raw):
+                result = await self.plugin.memo_at_command_rewrite(message=dict(
+                    message, account_id="", processed_plain_text="@bot 备忘 喝水", raw_message=raw,
+                ))
+                self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘 喝水")
+
+    async def test_unstructured_at_requires_explicit_boolean_signal(self):
+        self.plugin._bot_ids_cache = {"99999"}
+        message = dict(self.capture_message(text="@群友 备忘 喝水"), processed_plain_text="@群友 备忘 喝水")
+        for flags in ({}, {"is_at": False, "is_mentioned": False}, {"is_at": 1, "is_mentioned": "true"}):
+            with self.subTest(flags=flags):
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=dict(message, **flags)))
+        for flag in ("is_at", "is_mentioned"):
+            with self.subTest(flag=flag):
+                result = await self.plugin.memo_at_command_rewrite(message=dict(
+                    message, processed_plain_text="@bot @bot 备忘 喝水", **{flag: True},
+                ))
+                self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘 喝水")
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=dict(
+                    message, processed_plain_text="备忘 喝水", **{flag: True},
+                )))
+
+    async def test_rewritten_command_bypasses_active_capture_window(self):
+        key = await self.begin_capture()
+        message = self.mentioned_message("备忘 喝水")
+        result = await self.plugin.memo_at_command_rewrite(message=message)
+        self.assertIsNone(await self.plugin.hook_receive(**result["modified_kwargs"]))
+        self.assertIsNone(await self.plugin.hook_receive(message=self.capture_message(text="/备忘查")))
+        self.plugin._parse_intent.assert_not_awaited()
+        self.assertEqual(self.plugin._captures[key]["text_parts"], ["group note"])
+
+    async def test_invalid_memo_commands_skip_llm_fallback_and_capture(self):
+        self.plugin._begin_capture = AsyncMock()
+        for llm_error in (False, True):
+            self.llm_error = llm_error
+            for body in ("备忘查 一下", "备忘暂停 是啥", "//备忘查", "/ 备忘查", "备忘清理 随便",
+                         "备忘删123", "备忘查？", "备忘查一下"):
+                with self.subTest(body=body, llm_error=self.llm_error):
+                    message = self.mentioned_message(body)
+                    self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+                    self.assertIsNone(await self.plugin.hook_receive(message=message))
+            self.assertNotIn("llm.generate", [name for name, args in self.calls])
+            self.plugin._begin_capture.assert_not_awaited()
+        self.assertFalse(self.plugin._captures)
+
+    async def test_invalid_memo_commands_leave_active_capture_unchanged(self):
+        key = await self.begin_capture()
+        for body in ("备忘删123", "备忘查？", "备忘查一下"):
+            with self.subTest(body=body):
+                message = self.mentioned_message(body)
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+                self.assertIsNone(await self.plugin.hook_receive(message=message))
+                self.assertEqual(self.plugin._captures[key]["text_parts"], ["group note"])
+        self.plugin._parse_intent.assert_not_awaited()
+
+    async def test_quoted_invalid_memo_commands_skip_llm_and_active_capture(self):
+        messages = [self.mentioned_message(body) for body in ("备忘删123", "备忘查？", "//备忘查")]
+        for message in messages:
+            message["raw_message"].insert(0, {"type": "reply", "data": {"target_message_content": "请处理报告。"}})
+        self.plugin._begin_capture = AsyncMock(wraps=self.plugin._begin_capture)
+        for llm_error in (False, True):
+            self.llm_error = llm_error
+            for message in messages:
+                with self.subTest(text=message["processed_plain_text"], llm_error=llm_error):
+                    self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+                    self.assertIsNone(await self.plugin.hook_receive(message=message))
+        self.assertNotIn("llm.generate", [name for name, args in self.calls])
+        self.plugin._begin_capture.assert_not_awaited()
+        self.assertFalse(self.plugin._captures)
+
+        key = await self.begin_capture()
+        for message in messages:
+            with self.subTest(text=message["processed_plain_text"], active_capture=True):
+                self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+                self.assertIsNone(await self.plugin.hook_receive(message=message))
+                self.assertEqual(self.plugin._captures[key]["text_parts"], ["group note"])
+
+    async def test_quoted_natural_language_preserves_context(self):
+        body = "一小时后提醒我处理这个"
+        message = self.mentioned_message(body)
+        message["raw_message"].insert(0, {"type": "reply", "data": {"target_message_content": "请处理报告。"}})
+        expected = "[引用] 请处理报告。" + body
+        self.plugin._parse_intent = AsyncMock(return_value=(True, "", None, "auto"))
+        self.addAsyncCleanup(self.plugin._clear_captures)
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+        self.assertEqual(await self.plugin.hook_receive(message=message), {"action": "abort"})
+        self.assertEqual(self.plugin._parse_intent.await_args.args[0], expected)
+        capture = next(iter(self.plugin._captures.values()))
+        self.assertEqual(capture["text_parts"], [expected])
+        self.assertEqual(await self.plugin.hook_receive(message=message), {"action": "abort"})
+        self.assertEqual(capture["text_parts"], [expected, expected])
+
+    async def test_primary_bot_account_follows_platform_after_reload(self):
+        account = "12345"
+        self.bot_config.update({"bot.platform": "discord", "bot.qq_account": account})
+        message = dict(self.mentioned_message("备忘查"), account_id=None, is_at=False, is_mentioned=False)
+        message["raw_message"][0]["data"]["target_user_id"] = account
+        discord_message = dict(message, platform="discord")
+        result = await self.plugin.memo_at_command_rewrite(message=discord_message)
+        self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘查")
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+        self.bot_config["bot.platform"] = ""
+        await self.plugin.on_config_update("bot", {}, "2")
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=discord_message))
+        result = await self.plugin.memo_at_command_rewrite(message=message)
+        self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘查")
+
+    async def test_placeholder_bot_accounts_are_ignored(self):
+        self.bot_config.update({"bot.qq_account": "0", "bot.platforms": ["discord:0", "discord:", "discord:CaseID"]})
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("qq"), set())
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("discord"), {"CaseID"})
+
+    async def test_bot_config_reload_discards_inflight_read(self):
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        self.bot_config["bot.qq_account"] = "11111"
+
+        async def delayed_get(key, default):
+            value = self.bot_config.get(key, default)
+            if key == "bot.qq_account":
+                started.set()
+                await resume.wait()
+            return value
+
+        with patch.object(type(self.plugin.ctx.config), "get", side_effect=delayed_get):
+            pending = asyncio.create_task(self.plugin._get_bot_ids_for_platform("qq"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.bot_config["bot.qq_account"] = "22222"
+            await self.plugin.on_config_update("bot", {}, "2")
+            resume.set()
+            self.assertEqual(await pending, set())
+        self.assertIsNone(self.plugin._bot_ids_by_platform_cache)
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("qq"), {"22222"})
+
+    async def test_bot_id_fallback_is_platform_scoped_and_invalidated(self):
+        qq_id = "12345"
+        self.bot_config.update({"bot.qq_account": qq_id, "bot.platforms": ["Discord:99999", "other:CaseID"]})
+        self.plugin._parse_intent = AsyncMock(return_value=(False, "", None, ""))
+        message = dict(self.mentioned_message("备忘查"), account_id=None, is_at=False, is_mentioned=False)
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+        self.assertIsNone(await self.plugin.hook_receive(message=message))
+        message["raw_message"][1]["data"] = "明天提醒我喝水"
+        message["processed_plain_text"] = "@群 机器人 明天提醒我喝水"
+        self.assertIsNone(await self.plugin.hook_receive(message=message))
+        self.plugin._parse_intent.assert_not_awaited()
+        message["raw_message"][0]["data"]["target_user_id"] = qq_id
+        self.assertIsNone(await self.plugin.hook_receive(message=message))
+        self.plugin._parse_intent.assert_awaited_once()
+        message["raw_message"][1]["data"] = "备忘查"
+        message["processed_plain_text"] = "@群 机器人 备忘查"
+        message["message_info"]["user_info"]["user_id"] = "99999"
+        self.assertFalse(await self.plugin._is_bot_message(message))
+        self.assertTrue(await self.plugin._is_bot_message(dict(message, platform="Discord")))
+        result = await self.plugin.memo_at_command_rewrite(message=message)
+        self.assertEqual(result["modified_kwargs"]["message"]["processed_plain_text"], "/备忘查")
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=dict(message, platform="unknown")))
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("other"), {"CaseID"})
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("discord"), {"99999"})
+        self.bot_config["bot.qq_account"] = "77777"
+        await self.plugin.on_config_update("bot", {}, "2")
+        self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+        self.assertEqual(await self.plugin._get_bot_ids_for_platform("qq"), {"77777"})
+
+    async def test_wrapped_components_survive_both_hooks(self):
+        self.plugin._bot_ids_cache = {"99999"}
+        self.plugin._parse_intent = AsyncMock(return_value=(True, "喝水", None, "auto"))
+        self.plugin._begin_capture = AsyncMock()
+        for as_object in (False, True):
+            for body in ("备忘查", "明天提醒我喝水"):
+                with self.subTest(as_object=as_object, body=body):
+                    message = dict(self.mentioned_message(body), is_at=False)
+                    components = message["raw_message"] + [
+                        {"type": "reply", "target_message_id": "quoted"},
+                        {"type": "image", "binary_data_base64": "YWJj", "name": "photo"},
+                    ]
+                    message["raw_message"] = (SimpleNamespace(components=[SimpleNamespace(**part) for part in components])
+                                              if as_object else {"components": components})
+                    result = await self.plugin.memo_at_command_rewrite(message=message)
+                    if body == "备忘查":
+                        self.assertIsNone(await self.plugin.hook_receive(**result["modified_kwargs"]))
+                        self.plugin._parse_intent.assert_not_awaited()
+                    else:
+                        self.assertIsNone(result)
+                        self.assertEqual(await self.plugin.hook_receive(message=message), {"action": "abort"})
+                        self.assertEqual(self.plugin._parse_intent.await_args.args[0], body)
+                        capture = self.plugin._begin_capture.await_args.kwargs
+                        self.assertEqual(capture["reply_to"], "quoted")
+                        self.assertEqual(capture["media"], [{"kind": "image", "data": "YWJj", "name": "photo"}])
+                        self.plugin._parse_intent.reset_mock()
+
+    async def test_natural_language_reminders_still_capture(self):
+        self.plugin._bot_ids_cache = {"99999"}
+        self.plugin._parse_intent = AsyncMock(return_value=(True, "喝水", time.time() + 3600, ""))
+        self.plugin._announce_result = AsyncMock()
+        bodies = ("一小时后提醒我喝水", "明天提醒我写备忘录", "帮我记个备忘明天交报告", "备忘录帮我记一下一小时后喝水")
+        messages = [self.mentioned_message(body) for body in bodies]
+        messages.append(self.capture_message(group="", stream="private-a", text=bodies[0]))
+        for message in messages:
+            self.assertIsNone(await self.plugin.memo_at_command_rewrite(message=message))
+            self.assertEqual(await self.plugin.hook_receive(message=message), {"action": "abort"})
+        self.assertEqual([task["task_text"] for task in self.plugin._tasks], ["喝水"] * len(messages))
 
     async def begin_capture(self, **changes):
         values = dict(user_id="10001", group_id="20001", source_stream="group-a", platform="qq",

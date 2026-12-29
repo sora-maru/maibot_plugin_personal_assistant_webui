@@ -57,12 +57,22 @@ def sniff_image_ext(data: bytes) -> str:
     return ".jpg"
 
 
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    return value.get(name, default) if isinstance(value, dict) else getattr(value, name, default)
+
+
+def message_components(message: Any) -> list[Any] | tuple[Any, ...]:
+    raw = _field(message, "raw_message")
+    components = _field(raw, "components", raw)
+    return components if isinstance(components, (list, tuple)) else []
+
+
 def seg_type(seg: Any) -> str:
-    return str((seg or {}).get("type") or "").strip().lower()
+    return str(_field(seg, "format_name") or _field(seg, "type") or "").strip().lower()
 
 
 def seg_data(seg: Any) -> str:
-    return str((seg or {}).get("data") or "").strip()
+    return str(_field(seg, "data") or _field(seg, "text") or "").strip()
 
 
 def seg_field(seg: Any, *names: str, default: str = "") -> Any:
@@ -70,17 +80,11 @@ def seg_field(seg: Any, *names: str, default: str = "") -> Any:
 
     优先从 ``seg["data"]`` 字典内取，再回退到段顶层（兼容旧/测试格式）。
     """
-    seg = seg or {}
-    data = seg.get("data")
-    if isinstance(data, dict):
-        for n in names:
-            v = data.get(n)
-            if v not in (None, ""):
-                return v
-    for n in names:
-        v = seg.get(n)
-        if v not in (None, ""):
-            return v
+    for source in (_field(seg, "data"), seg):
+        for name in names:
+            value = _field(source, name)
+            if value not in (None, ""):
+                return value
     return default
 
 
@@ -94,10 +98,14 @@ def seg_target_id(seg: Any) -> str:
     return str(seg_field(seg, "target_user_id", "target_message_id", "data")).strip()
 
 
+def message_input_text(message: Any) -> str:
+    return "".join(seg_data(seg) for seg in message_components(message) if seg_type(seg) == "text").strip()
+
+
 def message_text(message: Any) -> str:
     """从消息里提取纯文本（text 段 + reply 引用内容标记）。"""
     parts: list[str] = []
-    for seg in (message or {}).get("raw_message") or []:
+    for seg in message_components(message):
         t = seg_type(seg)
         if t == "text":
             parts.append(seg_data(seg))
@@ -109,7 +117,7 @@ def message_text(message: Any) -> str:
 
 
 def message_reply_id(message: Any) -> str:
-    for seg in (message or {}).get("raw_message") or []:
+    for seg in message_components(message):
         if seg_type(seg) == "reply":
             return str(seg_field(seg, "target_message_id", "data")).strip()
     return ""
@@ -117,7 +125,7 @@ def message_reply_id(message: Any) -> str:
 
 def message_at_ids(message: Any) -> list[str]:
     ids: list[str] = []
-    for seg in (message or {}).get("raw_message") or []:
+    for seg in message_components(message):
         if seg_type(seg) == "at":
             target = seg_target_id(seg)
             if target:
@@ -127,20 +135,14 @@ def message_at_ids(message: Any) -> list[str]:
 
 def message_media_segments(message: Any) -> list[Any]:
     out: list[Any] = []
-    for seg in (message or {}).get("raw_message") or []:
+    for seg in message_components(message):
         if seg_type(seg) in ("image", "file"):
             out.append(seg)
     return out
 
 
 def _b64_decode_any(seg: Any) -> str:
-    return str(
-        (seg or {}).get("binary_data_base64")
-        or (seg or {}).get("image_base64")
-        or (seg or {}).get("base64")
-        or (seg or {}).get("data")
-        or ""
-    ).strip()
+    return str(seg_field(seg, "binary_data_base64", "image_base64", "base64", "data")).strip()
 
 
 def matches_admin(admin_ids: list[str], user_id: str, platform: str = "") -> bool:

@@ -8,12 +8,14 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from .commands import is_memo_command
 from .config import _DEFAULT_REJECT_MESSAGE, _HINT_WORDS, _IMAGE_EXTS, _STATUS_FAILED, _STATUS_PENDING
 from .message_utils import (
     _b64_decode_any,
     _capture_key,
     extract_plain_id,
     message_at_ids,
+    message_input_text,
     message_media_segments,
     message_reply_id,
     message_text,
@@ -70,10 +72,11 @@ class CaptureMixin:
         return str((message or {}).get("platform") or "qq").strip() or "qq"
 
     async def _is_bot_message(self, message: Any) -> bool:
-        sender = extract_plain_id(self._extract_user(message))
+        platform = self._extract_platform(message)
+        sender = normalize_user_id_for_platform(self._extract_user(message), platform)
         if not sender:
             return False
-        bot_ids = await self._get_bot_ids()
+        bot_ids = await self._get_bot_ids_for_platform(platform)
         return sender in bot_ids
 
     # ==================== LLM ====================
@@ -450,6 +453,13 @@ class CaptureMixin:
         message = kwargs.get("message") or {}
         if not isinstance(message, dict) or message.get("is_notify"):
             return None
+        processed = str(message.get("processed_plain_text") or "").strip()
+        if processed and is_memo_command(processed):
+            return None
+        user_text = message_input_text(message) or processed
+        body = re.sub(r"^(?:@\S+\s+)+", "", user_text)
+        if is_memo_command(body) or re.match(r"^(?:/+\s*备忘|备忘(?:开关|查|删|暂停|恢复|管理|清理))", body):
+            return None
         if await self._is_bot_message(message):
             return None
 
@@ -465,6 +475,7 @@ class CaptureMixin:
             return None
         user_id = normalize_user_id_for_platform(raw_user, platform) or cap_uid
 
+        text = message_text(message)
         now = datetime.now()
         cap = self._captures.get(key)
         if (
@@ -475,7 +486,6 @@ class CaptureMixin:
             and extract_plain_id(cap.get("user_id")) == cap_uid
             and now.timestamp() - float(cap.get("start_ts") or 0) < self.config.reminder.capture_window_sec
         ):
-            text = message_text(message)
             media = await self._collect_media_with_reply(message)
             if (
                 not self.config.plugin.enabled
@@ -489,16 +499,11 @@ class CaptureMixin:
                 self._append_capture_media(key, media)
             return {"action": "abort"}
 
-        text = message_text(message)
-        if re.match(r"^/?备忘(?:开关|查|删|暂停|恢复|管理|清理|\s|$)", text.strip()):
-            return None
-
         mentioned = bool(message.get("is_at") or message.get("is_mentioned"))
         is_private = not group_id
         if not mentioned and not is_private:
-            at_ids = [extract_plain_id(x) for x in message_at_ids(message)]
-            bot_ids = await self._get_bot_ids()
-            if not bot_ids or not any(a in bot_ids for a in at_ids):
+            bot_ids = await self._get_bot_ids_for_platform(platform)
+            if not any(normalize_user_id_for_platform(target, platform) in bot_ids for target in message_at_ids(message)):
                 return None
 
         intent = await self._parse_intent(text or "[无文本]", now)
@@ -587,11 +592,11 @@ class CaptureMixin:
             if t == "image":
                 b64 = _b64_decode_any(seg)
                 if not b64:
-                    hashv = str((seg or {}).get("binary_hash") or (seg or {}).get("hash") or "").strip().lower()
+                    hashv = str(seg_field(seg, "binary_hash", "hash")).strip().lower()
                     if hashv:
                         b64 = await self._load_image_base64_by_hash(hashv)
                 if b64:
-                    media.append({"kind": "image", "data": b64, "name": str((seg or {}).get("name") or "")})
+                    media.append({"kind": "image", "data": b64, "name": str(seg_field(seg, "name"))})
             elif t == "file":
                 file_ref = str(seg_field(seg, "file_ref") or "").strip()
                 url = str(seg_field(seg, "url") or "").strip()
