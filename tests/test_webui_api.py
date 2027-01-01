@@ -39,14 +39,28 @@ class WebUITests(unittest.TestCase):
         root = Path(__file__).parents[1]
         manifest = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
         webui = json.loads((root / "webui.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.7.1")
+        self.assertEqual(manifest["version"], "1.7.2")
+        self.assertEqual(manifest["plugin_type"], "tool")
+        self.assertEqual(manifest["sdk"], {"min_version": "2.23.0", "max_version": "2.99.99"})
         self.assertEqual(manifest["host_application"], {"min_version": "1.4.9", "max_version": "1.5.99"})
-        self.assertIn(manifest["display"]["icon"]["type"], {"lucide", "emoji", "local"})
+        icon = manifest["display"]["icon"]
+        self.assertEqual(icon, {"type": "local", "value": "assets/icon.png", "fallback": "calendar-clock"})
+        image = (root / icon["value"]).read_bytes()
+        self.assertLessEqual(len(image), 512 * 1024)
+        self.assertEqual(image[:16], b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        self.assertEqual(int.from_bytes(image[16:20], "big"), 512)
+        self.assertEqual(int.from_bytes(image[20:24], "big"), 512)
+        self.assertTrue(image.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"))
         self.assertIn("image.get_by_hash", manifest["capabilities"])
         self.assertIn(webui["pages"][0]["icon"], {"puzzle", "chart", "settings", "database", "list"})
         self.assertEqual({"list", "export", "media"} & set(webui["pages"][0]["queries"]), {"list", "export", "media"})
         self.assertEqual({"create", "update", "delete", "retry", "import"} & set(webui["pages"][0]["actions"]),
                          {"create", "update", "delete", "retry", "import"})
+
+    def test_webui_has_no_external_frames_or_links(self):
+        html = (Path(__file__).parents[1] / "webui/index.html").read_text(encoding="utf-8")
+        self.assertNotRegex(html, r"(?i)<\s*iframe\b")
+        self.assertNotRegex(html, r"""(?i)\b(?:href|src|action)\s*=\s*['"]?\s*(?://|https?:|javascript:|ftp:)""")
 
     def test_list_filters_and_only_returns_safe_fields(self):
         plugin = plugin_with([

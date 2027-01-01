@@ -1,14 +1,14 @@
 # 个人备忘助手 WebUI
 
-当前版本 **1.7.1**。基于 [LDrumDusk/maibot_personal_assistant](https://github.com/LDrumDusk/maibot_personal_assistant) 派生重构，保留原作者 MIT 许可与署名。
+当前版本 **1.7.2**。基于 [LDrumDusk/maibot_personal_assistant](https://github.com/LDrumDusk/maibot_personal_assistant) 派生重构，保留原作者 MIT 许可与署名。
 
 通过艾特麦麦或 `/备忘 一小时后提醒我喝水` 创建定时提醒，到期由回复模型结合人设生成自然提醒，支持图片和文件附件。WebUI 沿用 MaiBot 登录态，不开放独立端口。
 
 ## 安装与兼容
 
 - 插件 ID：`github.sora-maru.personal-assistant-webui`；Python **3.12+**。
-- 推荐 MaiBot **v1.5.0** / WebUI **1.10.12** / Plugin SDK **v2.24.0**。
-- 清单范围：Host **1.4.9–1.5.99**、SDK **2.23.0–2.24.99**。更新时保留原配置和数据目录；`plugin.config_version = "1.0.0"` 不变，旧配置与旧 `repeat_daily` 任务自动兼容。不要同时启用原版插件。
+- 推荐 MaiBot **v1.5.1** / WebUI **1.10.13** / Plugin SDK **v2.25.0**。
+- 清单范围：Host **1.4.9–1.5.99**、SDK **2.23.0–2.99.99**。更新时保留原配置和数据目录；`plugin.config_version = "1.0.0"` 不变，旧配置与旧 `repeat_daily` 任务自动兼容。不要同时启用原版插件。
 
 ## 周期、重试与 WebUI 管理
 
@@ -57,7 +57,7 @@
 内部实现拆分在 `personal_assistant_core/` 下，经插件专属包相对导入，继续只声明 **9 项 capabilities**，全部 WebUI 绑定为私有 API。
 
 ```console
-python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.5.0 --sdk-root /path/to/maibot-sdk-v2.24.0 --run-tests
+python -B tools/check_compat.py --host-root /path/to/MaiBot-v1.5.1 --sdk-root /path/to/maibot-sdk-v2.25.0 --run-tests
 node tests/test_webui_browser.cjs
 ```
 

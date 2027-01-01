@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from maibot_sdk import __version__ as sdk_version
 from maibot_sdk.context import PluginContext, PluginPaths
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -635,15 +636,32 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(task["remind_at"], time.time())
         module.create_plugin()._require_sent(receipt)
 
-    async def test_sdk_proxy_post_delivery_errors_keep_daily_success(self):
+    async def run_delivered_ticks(self, task):
         self.post_delivery_errors = ["store"]
+        if tuple(map(int, sdk_version.split(".")[:2])) >= (2, 25):
+            with self.assertLogs(self.plugin.ctx.logger, level="WARNING") as logs:
+                await self.plugin._tick()
+            self.assertTrue(any(record.levelname == "WARNING" and "delivered-id" in record.getMessage()
+                                and "store" in record.getMessage() for record in logs.records), logs.output)
+        else:
+            await self.plugin._tick()
+        await self.plugin._tick()
+        self.assertFalse(task.get("retry_count"))
+        self.assertIsNone(task.get("next_retry_at"))
+
+    async def test_sdk_proxy_post_delivery_errors_keep_daily_success(self):
         task = await self.due_task()
         scheduled = datetime.fromtimestamp(task["remind_at"])
-        await self.plugin._tick()
-        await self.plugin._tick()
+        await self.run_delivered_ticks(task)
         self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.custom", "send.text"])
         self.assertEqual((task["last_status"], task["status"]), ("done", "pending"))
         self.assertEqual(datetime.fromtimestamp(task["remind_at"]), scheduled + timedelta(days=1))
+
+    async def test_sdk_proxy_post_delivery_errors_finish_once_without_retry(self):
+        task = await self.due_task(repeat_daily=False, channel_pref="private")
+        await self.run_delivered_ticks(task)
+        self.assertEqual([name for name, _ in self.calls if name.startswith("send.")], ["send.text"])
+        self.assertEqual(task["status"], "done")
 
     async def test_failed_receipt_is_not_recorded_as_success(self):
         self.send_success = False

@@ -7,10 +7,10 @@ on:
     inputs:
       host_tag:
         description: MaiBot tag
-        default: v1.5.0
+        default: v1.5.1
       sdk_tag:
         description: Plugin SDK tag
-        default: v2.24.0
+        default: v2.25.0
   schedule:
     - cron: '0 3 * * 1'
 permissions:
@@ -23,7 +23,7 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"manual":true}]' ||
-            '[{"host":"v1.4.10","sdk":"v2.23.0"},{"host":"v1.5.0","sdk":"v2.24.0"}]') }}
+            '[{"host":"v1.4.10","sdk":"v2.23.0"},{"host":"v1.5.1","sdk":"v2.25.0"}]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,12 +35,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Mai-with-u/MaiBot
-          ref: ${{ matrix.host || inputs.host_tag || 'v1.5.0' }}
+          ref: ${{ matrix.host || inputs.host_tag || 'v1.5.1' }}
           path: .references/host
       - uses: actions/checkout@v4
         with:
           repository: Mai-with-u/maibot-plugin-sdk
-          ref: ${{ matrix.sdk || inputs.sdk_tag || 'v2.24.0' }}
+          ref: ${{ matrix.sdk || inputs.sdk_tag || 'v2.25.0' }}
           path: .references/sdk
       - run: python -m pip install -r requirements-dev.txt
       - run: python -B tools/check_compat.py --host-root .references/host --sdk-root .references/sdk --run-tests
@@ -77,12 +77,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Mai-with-u/MaiBot
-          ref: ${{ inputs.host_tag || 'v1.5.0' }}
+          ref: ${{ inputs.host_tag || 'v1.5.1' }}
           path: .references/host
       - uses: actions/checkout@v4
         with:
           repository: Mai-with-u/maibot-plugin-sdk
-          ref: ${{ inputs.sdk_tag || 'v2.24.0' }}
+          ref: ${{ inputs.sdk_tag || 'v2.25.0' }}
           path: .references/sdk
       - run: python -m pip install -r requirements-dev.txt
       - run: npm install --no-save --prefix /tmp/pw playwright

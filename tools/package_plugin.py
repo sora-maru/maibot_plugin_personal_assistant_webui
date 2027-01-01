@@ -7,6 +7,8 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+from icon_validation import validate_local_icon
+
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "maibot_plugin_personal_assistant_webui"
 
@@ -33,6 +35,7 @@ def main():
     manifest = json.loads(files["_manifest.json"])
     declaration = json.loads(files["webui.json"])
     assert manifest["display"]["icon"]["type"] in {"lucide", "emoji", "local"}
+    validate_local_icon(manifest, ROOT, files)
     assert declaration["pages"][0]["icon"] in {"puzzle", "chart", "settings", "database", "list"}
     assert declaration["pages"][0]["entry"] in files
     inventory = "".join(f"{hashlib.sha256(content).hexdigest()}  {name}\n" for name, content in sorted(files.items()))

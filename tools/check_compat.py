@@ -18,6 +18,8 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Literal, Optional
 
+from icon_validation import validate_local_icon
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -135,7 +137,9 @@ def main():
     manifest_models = types.ModuleType("memo_host_manifest_models")
     sys.modules[manifest_models.__name__] = manifest_models
     exec(compile(tree, str(manifest_path), "exec"), manifest_models.__dict__)
-    manifest = manifest_models.PluginManifest.model_validate(json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8")))
+    declaration = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
+    validate_local_icon(declaration, ROOT)
+    manifest = manifest_models.PluginManifest.model_validate(declaration)
     for version, bounds in ((host_version, manifest.host_application), (sdk_version, manifest.sdk)):
         ok, reason = manifest_models.VersionComparator.is_in_range(version, bounds.min_version, bounds.max_version)
         if not ok:
